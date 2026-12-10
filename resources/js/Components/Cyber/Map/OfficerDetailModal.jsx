@@ -37,7 +37,7 @@ export default function OfficerDetailModal({ feature, onClose, onPhoto, onLocate
                 <dt>Punch in</dt><dd>{clockOf(p.punch_in?.time) ?? 'Not recorded'}{placeOf(p.punch_in) ? ` · ${placeOf(p.punch_in)}` : ''}</dd>
                 <dt>Punch out</dt><dd>{clockOf(p.punch_out?.time) ?? 'Not yet'}{placeOf(p.punch_out) ? ` · ${placeOf(p.punch_out)}` : ''}</dd>
                 <dt>Cycles</dt><dd>{p.cycles}</dd>
-                <dt>Photo proof</dt><dd>{p.requires_photo ? 'Required by attendance type' : 'Not required'}</dd>
+                <dt>Photo proof</dt><dd>Required for employee punches; biometric terminal punches are exempt</dd>
             </dl>
             {(p.punch_in?.photo || p.punch_out?.photo) && (
                 <div className="cy-modal__section cy-modal__photos">

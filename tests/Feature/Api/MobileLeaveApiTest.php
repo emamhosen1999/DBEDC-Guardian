@@ -2,8 +2,16 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\HRM\Leave;
+use App\Models\HRM\LeaveLedger;
+use App\Models\HRM\LeaveSetting;
 use App\Models\User;
+use App\Services\Attendance\Contracts\ScheduleResolver;
+use App\Services\Attendance\DTO\ShiftSchedule;
+use App\Services\Leave\LeaveLedgerService;
+use App\Services\Leave\LeaveOverlapService;
 use Carbon\Carbon;
+use Carbon\CarbonInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -57,6 +65,7 @@ class MobileLeaveApiTest extends TestCase
     {
         $user = User::factory()->create([]);
         $otherUser = User::factory()->create([]);
+        $this->bindScheduleResolver();
 
         $year = now()->year;
 
@@ -144,6 +153,7 @@ class MobileLeaveApiTest extends TestCase
     public function test_leave_analytics_can_be_filtered_by_leave_type(): void
     {
         $user = User::factory()->create([]);
+        $this->bindScheduleResolver();
         $year = now()->year;
 
         $casualLeaveTypeId = $this->createLeaveType([
@@ -195,10 +205,42 @@ class MobileLeaveApiTest extends TestCase
             ->assertJsonPath('data.leave_type_breakdown.0.total_days', 5);
     }
 
+    public function test_leave_analytics_counts_working_days_and_splits_them_across_months(): void
+    {
+        $user = User::factory()->create([]);
+        $year = now()->year;
+        $leaveTypeId = $this->createLeaveType();
+        $weeklyOff = Carbon::create($year, 2, 1)->toDateString();
+        $this->bindScheduleResolver([$weeklyOff]);
+
+        $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => Carbon::create($year, 1, 31)->toDateString(),
+            'to_date' => Carbon::create($year, 2, 2)->toDateString(),
+            'no_of_days' => 3,
+            'status' => 'Approved',
+        ]);
+
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson('/api/v1/leaves/analytics?year='.$year);
+
+        $response->assertOk()
+            ->assertJsonPath('data.totals.approved_days', 2)
+            ->assertJsonPath('data.totals.total_days', 2);
+
+        $monthly = collect($response->json('data.monthly'))->keyBy('month');
+
+        $this->assertSame(1, $monthly->get(1)['approved_days']);
+        $this->assertSame(1, $monthly->get(2)['approved_days']);
+        $this->assertSame(1, $monthly->get(1)['requests']);
+        $this->assertSame(0, $monthly->get(2)['requests']);
+    }
+
     public function test_authenticated_user_can_fetch_leave_calendar_with_holidays(): void
     {
         $user = User::factory()->create([]);
         $otherUser = User::factory()->create([]);
+        $this->bindScheduleResolver();
 
         $year = now()->year;
         $month = now()->month;
@@ -289,6 +331,7 @@ class MobileLeaveApiTest extends TestCase
     public function test_leave_calendar_can_be_filtered_by_leave_type(): void
     {
         $user = User::factory()->create([]);
+        $this->bindScheduleResolver();
         $year = now()->year;
         $month = now()->month;
 
@@ -330,6 +373,33 @@ class MobileLeaveApiTest extends TestCase
             ->assertJsonPath('data.summary.rejected_leave_days', 0)
             ->assertJsonCount(1, 'data.leaves')
             ->assertJsonPath('data.leaves.0.leave_type', $casualLeaveTypeId);
+    }
+
+    public function test_leave_calendar_counts_working_days_using_the_shared_day_calculator(): void
+    {
+        $user = User::factory()->create([]);
+        $year = now()->year;
+        $month = now()->month;
+        $startDate = Carbon::create($year, $month, 10);
+        $endDate = $startDate->copy()->addDays(2);
+        $weeklyOff = $startDate->copy()->addDay()->toDateString();
+        $leaveTypeId = $this->createLeaveType();
+        $this->bindScheduleResolver([$weeklyOff]);
+
+        $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => $startDate->toDateString(),
+            'to_date' => $endDate->toDateString(),
+            'no_of_days' => 3,
+            'status' => 'Approved',
+        ]);
+
+        Sanctum::actingAs($user);
+
+        $this->getJson('/api/v1/leaves/calendar?year='.$year.'&month='.$month)
+            ->assertOk()
+            ->assertJsonPath('data.summary.total_leave_days', 2)
+            ->assertJsonPath('data.summary.approved_leave_days', 2)
+            ->assertJsonPath('data.leaves.0.overlap_days', 2);
     }
 
     public function test_leave_calendar_validates_month_range(): void
@@ -530,6 +600,40 @@ class MobileLeaveApiTest extends TestCase
             ->assertJsonPath('data.by_type.0.id', $casualLeaveTypeId);
     }
 
+    public function test_leave_summary_preserves_half_day_values(): void
+    {
+        $user = User::factory()->create([]);
+        $leaveTypeId = $this->createLeaveType([
+            'days' => 5,
+        ]);
+        $yearStart = now()->startOfYear();
+
+        $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => $yearStart->copy()->addDays(2)->toDateString(),
+            'to_date' => $yearStart->copy()->addDays(2)->toDateString(),
+            'no_of_days' => 0.5,
+            'status' => 'Approved',
+        ]);
+        $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => $yearStart->copy()->addDays(4)->toDateString(),
+            'to_date' => $yearStart->copy()->addDays(4)->toDateString(),
+            'no_of_days' => 0.5,
+            'status' => 'New',
+        ]);
+
+        Sanctum::actingAs($user);
+
+        $response = $this->getJson('/api/v1/leaves/summary?year='.now()->year);
+
+        $response->assertOk()
+            ->assertJsonPath('data.totals.used', 0.5)
+            ->assertJsonPath('data.totals.pending', 0.5)
+            ->assertJsonPath('data.totals.balance', 4.5)
+            ->assertJsonPath('data.by_type.0.used', 0.5)
+            ->assertJsonPath('data.by_type.0.pending', 0.5)
+            ->assertJsonPath('data.by_type.0.balance', 4.5);
+    }
+
     public function test_authenticated_user_can_apply_leave_via_mobile_api(): void
     {
         $manager = User::factory()->create([]);
@@ -575,7 +679,8 @@ class MobileLeaveApiTest extends TestCase
 
     public function test_user_can_update_own_non_final_leave_request(): void
     {
-        $user = User::factory()->create([]);
+        $manager = User::factory()->create([]);
+        $user = User::factory()->create(['report_to' => $manager->id]);
 
         $leaveTypeId = $this->createLeaveType([
             'type' => 'Annual',
@@ -608,13 +713,60 @@ class MobileLeaveApiTest extends TestCase
             ->assertJsonPath('success', true)
             ->assertJsonPath('message', 'Leave request updated successfully.')
             ->assertJsonPath('data.id', $leaveId)
-            ->assertJsonPath('data.reason', 'Updated leave reason from mobile app.');
+            ->assertJsonPath('data.reason', 'Updated leave reason from mobile app.')
+            ->assertJsonPath('data.status', 'pending');
 
         $this->assertDatabaseHas('leaves', [
             'id' => $leaveId,
             'reason' => 'Updated leave reason from mobile app.',
-            'status' => 'new',
+            'status' => 'pending',
         ]);
+
+        $this->assertNotEmpty(DB::table('leaves')->where('id', $leaveId)->value('approval_chain'));
+    }
+
+    public function test_auto_approved_mobile_leave_uses_working_days_and_posts_ledger_consumption(): void
+    {
+        $this->app->bind(ScheduleResolver::class, fn () => new class implements ScheduleResolver
+        {
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                return new ShiftSchedule(
+                    start: $date->copy()->setTime(9, 0), end: $date->copy()->setTime(17, 0),
+                    crossesMidnight: false, graceInMinutes: 0, graceOutMinutes: 0,
+                    fullDayMinutes: 480, halfDayMinutes: 240, minPresentMinutes: 0,
+                    breakMinutes: 0, isWorkingDay: $date->isWeekday(), isScheduled: $date->isWeekday(),
+                );
+            }
+        });
+
+        $user = User::factory()->create([]);
+        $leaveTypeId = $this->createLeaveType([
+            'requires_approval' => false,
+            'auto_approve' => true,
+        ]);
+        $leaveType = LeaveSetting::findOrFail($leaveTypeId);
+        $ledger = app(LeaveLedgerService::class);
+        $fromDate = now()->next(Carbon::FRIDAY)->startOfDay();
+        $toDate = $fromDate->copy()->next(Carbon::MONDAY);
+        $year = (int) $fromDate->year;
+        $ledger->post($user->id, $leaveTypeId, $year, 'opening', 10);
+
+        Sanctum::actingAs($user);
+
+        $response = $this->postJson('/api/v1/leaves', [
+            'leave_type_id' => $leaveTypeId,
+            'from_date' => $fromDate->toDateString(),
+            'to_date' => $toDate->toDateString(),
+            'reason' => 'Leave over a weekend.',
+        ]);
+
+        $response->assertCreated()
+            ->assertJsonPath('data.status', 'approved')
+            ->assertJsonPath('data.no_of_days', 2);
+
+        $this->assertSame(8.0, $ledger->balance($user->id, $leaveType->id, $year));
+        $this->assertSame(1, LeaveLedger::query()->where('user_id', $user->id)->where('leave_type', $leaveTypeId)->where('txn_type', 'consumption')->count());
     }
 
     public function test_user_cannot_update_another_users_leave_request(): void
@@ -693,32 +845,69 @@ class MobileLeaveApiTest extends TestCase
         ]);
 
         $response->assertStatus(422)
-            ->assertJsonPath('success', false)
-            ->assertJsonPath('message', 'Leave dates overlap with an existing leave request.');
+            ->assertJsonPath('success', false);
+        $this->assertStringContainsString('leave already exists', $response->json('message'));
     }
 
     public function test_mobile_leave_application_blocks_overlapping_dates(): void
     {
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
+        $overlapDate = now()->addDays(7)->toDateString();
+        $overlapDay = Carbon::parse($overlapDate);
 
         $this->insertLeaveForUser($user->id, $leaveTypeId, [
-            'from_date' => now()->addDays(6)->toDateString(),
-            'to_date' => now()->addDays(7)->toDateString(),
+            'from_date' => $overlapDay->copy()->subDay()->toDateString(),
+            'to_date' => $overlapDate,
+            'status' => 'pending',
         ]);
+
+        $this->assertNotNull(app(LeaveOverlapService::class)->getOverlapErrorMessage(
+            (string) $user->getKey(),
+            $overlapDay,
+            $overlapDay
+        ));
 
         Sanctum::actingAs($user);
 
         $response = $this->postJson('/api/v1/leaves', [
             'leave_type_id' => $leaveTypeId,
-            'from_date' => now()->addDays(7)->toDateString(),
-            'to_date' => now()->addDays(8)->toDateString(),
+            'from_date' => $overlapDate,
+            'to_date' => $overlapDay->copy()->addDay()->toDateString(),
             'reason' => 'Overlapping leave request.',
         ]);
 
         $response->assertStatus(422)
-            ->assertJsonPath('success', false)
-            ->assertJsonPath('message', 'Leave dates overlap with an existing leave request.');
+            ->assertJsonPath('success', false);
+        $this->assertStringContainsString('leave already exists', $response->json('message'));
+    }
+
+    public function test_mobile_leave_application_ignores_cancelled_and_rejected_overlaps(): void
+    {
+        $user = User::factory()->create([]);
+        $leaveTypeId = $this->createLeaveType([
+            'requires_approval' => false,
+            'auto_approve' => true,
+        ]);
+        $date = now()->next(Carbon::MONDAY)->toDateString();
+
+        foreach (['cancelled', 'rejected'] as $status) {
+            $this->insertLeaveForUser($user->id, $leaveTypeId, [
+                'from_date' => $date,
+                'to_date' => $date,
+                'status' => $status,
+            ]);
+        }
+
+        Sanctum::actingAs($user);
+
+        $this->postJson('/api/v1/leaves', [
+            'leave_type_id' => $leaveTypeId,
+            'from_date' => $date,
+            'to_date' => $date,
+            'reason' => 'Submit after prior request ended.',
+        ])->assertCreated()
+            ->assertJsonPath('data.status', 'approved');
     }
 
     public function test_user_can_cancel_own_non_final_leave(): void
@@ -766,6 +955,8 @@ class MobileLeaveApiTest extends TestCase
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
         $leaveId = $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => now()->subDay()->toDateString(),
+            'to_date' => now()->subDay()->toDateString(),
             'status' => 'Approved',
         ]);
 
@@ -775,7 +966,36 @@ class MobileLeaveApiTest extends TestCase
 
         $response->assertStatus(422)
             ->assertJsonPath('success', false)
-            ->assertJsonPath('message', 'This leave request can no longer be cancelled.');
+            ->assertJsonPath('message', 'An approved leave that has already started can only be cancelled by an approver.');
+    }
+
+    public function test_user_can_cancel_future_approved_mobile_leave_and_reverse_its_ledger_consumption(): void
+    {
+        $user = User::factory()->create([]);
+        $leaveTypeId = $this->createLeaveType();
+        $date = now()->addDays(3)->toDateString();
+        $leaveId = $this->insertLeaveForUser($user->id, $leaveTypeId, [
+            'from_date' => $date,
+            'to_date' => $date,
+            'no_of_days' => 1,
+            'status' => 'Approved',
+        ]);
+
+        $ledger = app(LeaveLedgerService::class);
+        $ledger->post($user->id, $leaveTypeId, (int) now()->year, 'opening', 5);
+        $ledger->consume(Leave::findOrFail($leaveId));
+
+        Sanctum::actingAs($user);
+
+        $this->deleteJson('/api/v1/leaves/'.$leaveId)
+            ->assertOk()
+            ->assertJsonPath('success', true);
+
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leaveId,
+            'status' => 'cancelled',
+        ]);
+        $this->assertSame(5.0, $ledger->balance($user->id, $leaveTypeId, (int) now()->year));
     }
 
     private function createLeaveType(array $overrides = []): int
@@ -796,6 +1016,38 @@ class MobileLeaveApiTest extends TestCase
         ], $overrides);
 
         return (int) DB::table('leave_settings')->insertGetId($payload);
+    }
+
+    /**
+     * @param  array<int, string>  $weeklyOffDates
+     */
+    private function bindScheduleResolver(array $weeklyOffDates = []): void
+    {
+        $this->app->bind(ScheduleResolver::class, fn () => new class($weeklyOffDates) implements ScheduleResolver
+        {
+            public function __construct(private array $weeklyOffDates) {}
+
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                if (in_array($date->toDateString(), $this->weeklyOffDates, true)) {
+                    return ShiftSchedule::nonWorking($date);
+                }
+
+                return new ShiftSchedule(
+                    start: $date->copy()->setTime(9, 0),
+                    end: $date->copy()->setTime(17, 0),
+                    crossesMidnight: false,
+                    graceInMinutes: 0,
+                    graceOutMinutes: 0,
+                    fullDayMinutes: 480,
+                    halfDayMinutes: 240,
+                    minPresentMinutes: 0,
+                    breakMinutes: 0,
+                    isWorkingDay: true,
+                    isScheduled: true,
+                );
+            }
+        });
     }
 
     private function insertLeaveForUser(string $userId, int $leaveTypeId, array $overrides = []): int

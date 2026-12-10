@@ -244,6 +244,8 @@ export default function ApprovalsInbox() {
                                                     <td>
                                                         {o.legacy
                                                             ? <><Badge soft color="secondary">legacy (hours)</Badge> {formatMinutes(o.requested_minutes)}</>
+                                                            : o.claim_kind === 'hourly' || o.claim_type === 'working_day'
+                                                                ? <><Badge soft color="secondary">Hourly</Badge> {formatMinutes(o.status === 'approved' ? o.payable_minutes ?? o.requested_minutes : o.requested_minutes)} {o.status === 'approved' ? 'approved' : 'requested'} · {COMP[o.compensation] ?? '—'}</>
                                                             : <>
                                                                 <b>{o.day_credit === 1 ? '1 day' : `${o.day_credit} day`}</b> · {TYPE[o.claim_type] ?? o.claim_type} · {COMP[o.compensation] ?? '—'}
                                                                 {o.end_time_declared && <div><Badge soft color="warning">No punch-out, end time declared by the employee</Badge></div>}

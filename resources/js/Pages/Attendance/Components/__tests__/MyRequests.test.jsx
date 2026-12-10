@@ -59,6 +59,8 @@ describe('MyRequests: overtime claims and re-upload', () => {
                 { id: 5, date: '2026-10-07', status: 'pending', claim_type: 'rest_day', compensation: 'replacement', day_credit: 1, legacy: false,
                   attachments: { files: [{ id: 1, name: 'a.jpg' }], returned_for_reupload: true, reupload: { reason: 'The photo is cut off at the bottom.' } } },
                 { id: 6, date: '2026-06-18', status: 'approved', requested_minutes: 120, legacy: true, attachments: { files: [], returned_for_reupload: false } },
+                { id: 7, date: '2026-11-29', status: 'pending', claim_type: 'working_day', claim_kind: 'hourly', requested_minutes: 90, legacy: false, attachments: { files: [], returned_for_reupload: false } },
+                { id: 8, date: '2026-11-28', status: 'approved', claim_type: 'working_day', claim_kind: 'hourly', requested_minutes: 90, payable_minutes: 60, legacy: false, attachments: { files: [], returned_for_reupload: false } },
             ],
         };
         await mount(<MyRequests />);
@@ -70,6 +72,8 @@ describe('MyRequests: overtime claims and re-upload', () => {
         expect([...host.querySelectorAll('button')].map((b) => b.textContent.trim())).toContain('Re-upload');
         expect(host.textContent).toContain('legacy (hours)');
         expect(host.textContent).toContain('120 min requested');
+        expect(host.textContent).toContain('1h 30m hourly overtime requested');
+        expect(host.textContent).toContain('1h hourly overtime approved');
     });
 });
 

@@ -25,6 +25,14 @@ class UserResource extends JsonResource
     {
         $resolvedAt = $this->resolvedAttendanceType();
         $resolvedTypes = $this->resolvedAttendanceTypes();
+        $locationTypeIntervals = [];
+
+        if ($this->work_location_id) {
+            $locationTypes = $this->workLocation()->with('attendanceTypes')->first()?->attendanceTypes ?? collect();
+            $locationTypeIntervals = $locationTypes
+                ->mapWithKeys(fn ($type) => [$type->getKey() => (int) ($type->pivot->tracking_interval_minutes ?? 30)])
+                ->all();
+        }
 
         return [
             'id' => (string) ($this->employee_id ?? $this->getKey()),
@@ -79,11 +87,15 @@ class UserResource extends JsonResource
                 'id' => $resolvedAt->id,
                 'name' => $resolvedAt->name,
                 'slug' => $resolvedAt->slug,
+                'requires_location' => $resolvedAt->requiresLocation(),
+                'location_tracking_interval_minutes' => $locationTypeIntervals[$resolvedAt->getKey()] ?? 30,
             ] : null,
             'attendance_types' => $resolvedTypes->map(fn ($t) => [
                 'id' => $t->id,
                 'name' => $t->name,
                 'slug' => $t->slug,
+                'requires_location' => $t->requiresLocation(),
+                'location_tracking_interval_minutes' => $locationTypeIntervals[$t->getKey()] ?? 30,
             ])->values(),
             'roles' => $this->relationLoaded('roles') ? $this->roles->pluck('name')->toArray() : [],
             'permissions' => $this->when(

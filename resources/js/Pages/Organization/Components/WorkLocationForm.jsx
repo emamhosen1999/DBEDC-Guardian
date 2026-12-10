@@ -26,6 +26,7 @@ const WorkLocationForm = ({ modalType, open, closeModal, onSuccess, currentRow, 
         timezone: '',
         is_active: true,
         attendance_type_ids: [],
+        attendance_type_tracking_intervals: {},
         biometric_device_ids: [],
     };
 
@@ -59,6 +60,12 @@ const WorkLocationForm = ({ modalType, open, closeModal, onSuccess, currentRow, 
                 timezone: currentRow.timezone || '',
                 is_active: currentRow.is_active ?? true,
                 attendance_type_ids: ids,
+                attendance_type_tracking_intervals: Object.fromEntries(
+                    (currentRow.attendance_types || []).map(type => [
+                        String(type.id),
+                        Number(type.pivot?.tracking_interval_minutes || 30),
+                    ])
+                ),
                 biometric_device_ids: (currentRow.biometric_devices || []).map(d => Number(d.id)),
             });
         } else {
@@ -74,6 +81,10 @@ const WorkLocationForm = ({ modalType, open, closeModal, onSuccess, currentRow, 
         attendance_type_ids: prev.attendance_type_ids.includes(id)
             ? prev.attendance_type_ids.filter(x => x !== id)
             : [...prev.attendance_type_ids, id],
+        attendance_type_tracking_intervals: {
+            ...prev.attendance_type_tracking_intervals,
+            [String(id)]: Number(prev.attendance_type_tracking_intervals[String(id)] || 30),
+        },
     }));
 
     const toggleBiometricDevice = (id) => setFormData(prev => ({
@@ -88,6 +99,12 @@ const WorkLocationForm = ({ modalType, open, closeModal, onSuccess, currentRow, 
         setErrors({});
 
         const payload = { ...formData };
+        payload.attendance_type_tracking_intervals = Object.fromEntries(
+            formData.attendance_type_ids.map(id => [
+                String(id),
+                Number(formData.attendance_type_tracking_intervals[String(id)] || 30),
+            ])
+        );
         // Normalise empty numeric/optional fields to null so the API stores NULL, not "".
         ['latitude', 'longitude', 'geofence_radius', 'code', 'description', 'address', 'timezone'].forEach((f) => {
             if (payload[f] === '' || payload[f] === undefined) payload[f] = null;
@@ -221,16 +238,47 @@ const WorkLocationForm = ({ modalType, open, closeModal, onSuccess, currentRow, 
                                 {attendanceTypes.length === 0 && (
                                     <Text size="1" color="gray">No attendance types configured.</Text>
                                 )}
-                                {attendanceTypes.map(type => (
-                                    <Text as="label" size="2" key={type.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                                        <Checkbox
-                                            checked={formData.attendance_type_ids.includes(type.id)}
-                                            onCheckedChange={() => toggleAttendanceType(type.id)}
-                                            disabled={isMutating}
-                                        />
-                                        {type.name}
-                                    </Text>
-                                ))}
+                                {attendanceTypes.map(type => {
+                                    const isSelected = formData.attendance_type_ids.includes(type.id);
+                                    const intervalKey = String(type.id);
+
+                                    return (
+                                        <Box key={type.id}>
+                                            <Text as="label" size="2" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                                                <Checkbox
+                                                    checked={isSelected}
+                                                    onCheckedChange={() => toggleAttendanceType(type.id)}
+                                                    disabled={isMutating}
+                                                />
+                                                {type.name}
+                                            </Text>
+                                            {isSelected && (
+                                                <Flex align="center" gap="2" mt="2" ml="6">
+                                                    <Text size="1" color="gray">Location tracking interval (minutes)</Text>
+                                                    <TextField.Root
+                                                        type="number"
+                                                        min="1"
+                                                        max="1440"
+                                                        step="1"
+                                                        value={formData.attendance_type_tracking_intervals[intervalKey] || 30}
+                                                        onChange={e => setFormData(prev => ({
+                                                            ...prev,
+                                                            attendance_type_tracking_intervals: {
+                                                                ...prev.attendance_type_tracking_intervals,
+                                                                [intervalKey]: e.target.value,
+                                                            },
+                                                        }))}
+                                                        disabled={isMutating}
+                                                        style={{ width: 100 }}
+                                                    />
+                                                </Flex>
+                                            )}
+                                            {errors[`attendance_type_tracking_intervals.${intervalKey}`] && (
+                                                <Text size="1" color="red">{errors[`attendance_type_tracking_intervals.${intervalKey}`][0]}</Text>
+                                            )}
+                                        </Box>
+                                    );
+                                })}
                             </Flex>
                             {errors.attendance_type_ids && <Text size="1" color="red">{errors.attendance_type_ids[0]}</Text>}
                         </Box>

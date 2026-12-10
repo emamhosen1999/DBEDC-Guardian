@@ -72,4 +72,33 @@ class LeaveDayCountServerSideTest extends TestCase
         $this->assertTrue($leave->is_half_day);
         $this->assertSame('first_half', $leave->half_day_session);
     }
+
+    /** @test */
+    public function it_rejects_a_leave_range_with_no_working_days(): void
+    {
+        $this->app->bind(ScheduleResolver::class, fn () => new class implements ScheduleResolver
+        {
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                return ShiftSchedule::nonWorking($date);
+            }
+        });
+
+        $user = User::factory()->create();
+        LeaveSetting::create(['type' => 'Casual', 'days' => 100, 'requires_approval' => true]);
+
+        try {
+            app(LeaveCrudService::class)->createLeave([
+                'user_id' => $user->id,
+                'leaveType' => 'Casual',
+                'fromDate' => '2026-03-02',
+                'toDate' => '2026-03-02',
+                'leaveReason' => 'leave on a non-working day',
+            ]);
+            $this->fail('A leave request with zero working days must be rejected.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame(422, $exception->getCode());
+            $this->assertSame('Selected dates do not include a working day.', $exception->getMessage());
+        }
+    }
 }

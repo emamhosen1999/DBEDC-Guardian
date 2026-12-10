@@ -156,6 +156,12 @@ Schedule::command('client-errors:prune')
     })
     ->appendOutputTo(storage_path('logs/client-errors-prune.log'));
 
+// Expired file-cache entries that are never read again otherwise remain on disk indefinitely.
+Schedule::command('cache:prune-expired')
+    ->dailyAt('03:10')->timezone(config('app.timezone', 'UTC'))
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/file-cache-prune.log'));
+
 // Aeon AI Copilot knowledge base refresh (daily at 04:00 AM off-peak)
 Schedule::command('aeon:index')
     ->dailyAt('04:00')->timezone(config('app.timezone', 'UTC'))

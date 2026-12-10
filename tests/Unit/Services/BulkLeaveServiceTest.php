@@ -5,11 +5,14 @@ namespace Tests\Unit\Services;
 use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
+use App\Services\Attendance\Contracts\ScheduleResolver;
+use App\Services\Attendance\DTO\ShiftSchedule;
 use App\Services\Leave\BulkLeaveService;
 use App\Services\Leave\LeaveCrudService;
 use App\Services\Leave\LeaveOverlapService;
 use App\Services\Leave\LeaveValidationService;
 use Carbon\Carbon;
+use Carbon\CarbonInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -26,6 +29,19 @@ class BulkLeaveServiceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+
+        $this->app->bind(ScheduleResolver::class, fn () => new class implements ScheduleResolver
+        {
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                return new ShiftSchedule(
+                    start: $date->copy()->setTime(9, 0), end: $date->copy()->setTime(17, 0),
+                    crossesMidnight: false, graceInMinutes: 0, graceOutMinutes: 0,
+                    fullDayMinutes: 480, halfDayMinutes: 240, minPresentMinutes: 0,
+                    breakMinutes: 0, isWorkingDay: true, isScheduled: true,
+                );
+            }
+        });
 
         $this->user = User::factory()->create();
         $this->leaveSetting = LeaveSetting::factory()->create([
@@ -63,6 +79,41 @@ class BulkLeaveServiceTest extends TestCase
             $this->assertEquals('valid', $dateResult['status']);
             $this->assertEmpty($dateResult['errors']);
         }
+    }
+
+    public function test_marks_duplicate_dates_as_conflicts()
+    {
+        $date = Carbon::tomorrow()->format('Y-m-d');
+        $result = $this->bulkLeaveService->validateDates([
+            'user_id' => $this->user->id,
+            'leave_type_id' => $this->leaveSetting->id,
+            'dates' => [$date, $date],
+        ]);
+
+        $this->assertSame('valid', $result['validation_results'][0]['status']);
+        $this->assertSame('conflict', $result['validation_results'][1]['status']);
+        $this->assertContains('Duplicate leave date selected', $result['validation_results'][1]['errors']);
+        $this->assertSame(1.0, $result['estimated_balance_impact']['requested_days']);
+    }
+
+    public function test_rejects_dates_without_a_working_day()
+    {
+        $this->app->bind(ScheduleResolver::class, fn () => new class implements ScheduleResolver
+        {
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                return ShiftSchedule::nonWorking($date);
+            }
+        });
+
+        $result = $this->bulkLeaveService->validateDates([
+            'user_id' => $this->user->id,
+            'leave_type_id' => $this->leaveSetting->id,
+            'dates' => [Carbon::tomorrow()->format('Y-m-d')],
+        ]);
+
+        $this->assertSame('conflict', $result['validation_results'][0]['status']);
+        $this->assertSame(0.0, $result['estimated_balance_impact']['requested_days']);
     }
 
     public function test_handles_overlapping_leaves_properly()

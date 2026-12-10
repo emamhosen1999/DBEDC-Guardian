@@ -6,6 +6,7 @@ use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Dashboard\DashboardWidget;
+use App\Services\Leave\LeaveDayCalculator;
 use Carbon\Carbon;
 
 /**
@@ -81,13 +82,19 @@ final class LeaveThisMonth extends DashboardWidget
             ->whereRaw('LOWER(status) = ?', ['approved'])
             ->where('from_date', '<=', $to->toDateString())
             ->where('to_date', '>=', $from->toDateString())
-            ->get(['user_id', 'leave_type', 'from_date', 'to_date', 'is_half_day']);
+            ->get(['user_id', 'leave_type', 'from_date', 'to_date', 'is_half_day', 'no_of_days']);
 
         $days = [];
         foreach ($leaves as $leave) {
             $start = Carbon::parse($leave->from_date)->startOfDay()->max($from);
             $end = Carbon::parse($leave->to_date)->startOfDay()->min($to);
-            $days[$leave->leave_type] = ($days[$leave->leave_type] ?? 0) + ($leave->is_half_day ? 0.5 : $start->diffInDays($end) + 1);
+            $leaveDays = app(LeaveDayCalculator::class)->compute(
+                (string) $leave->user_id,
+                $start,
+                $end,
+                (bool) $leave->is_half_day || (float) $leave->no_of_days === 0.5
+            );
+            $days[$leave->leave_type] = ($days[$leave->leave_type] ?? 0) + $leaveDays;
         }
         arsort($days);
 

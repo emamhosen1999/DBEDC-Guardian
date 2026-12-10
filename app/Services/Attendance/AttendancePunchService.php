@@ -181,9 +181,7 @@ class AttendancePunchService
     public function processPunch($user, Request $request): array
     {
         try {
-            // Anti-falsification: a field method that structurally requires a capture
-            // photo (geo-polygon / route-waypoint) must not accept a photo-less punch.
-            // Covers BOTH the web and mobile punch paths (both delegate here).
+            // Mobile punches require a valid captured image regardless of attendance type.
             if ($photoError = $this->guardRequiredPhoto($user, $request)) {
                 return $photoError;
             }
@@ -514,8 +512,8 @@ class AttendancePunchService
 
         $this->stampOfflineFlag($attendance, $request);
 
-        // Handle photo upload for polygon/route types
-        $this->handlePhotoUpload($attendance, $request, 'punchout_photo', $user);
+        // Store any photo provided by an employee punch.
+        $this->handlePhotoUpload($attendance, $request, 'punchout_photo');
 
         // Domain bus (additive, after-commit). When this runs inside the punch
         // transaction the event is held until commit and dropped on rollback.
@@ -548,8 +546,8 @@ class AttendancePunchService
 
         $this->stampOfflineFlag($attendance, $request);
 
-        // Handle photo upload for polygon/route types
-        $this->handlePhotoUpload($attendance, $request, 'punchin_photo', $user);
+        // Store any photo provided by an employee punch.
+        $this->handlePhotoUpload($attendance, $request, 'punchin_photo');
 
         try {
             $assessment = app(PunchPolicyGuard::class)->assess($user->id, $punchTime);
@@ -618,40 +616,32 @@ class AttendancePunchService
     }
 
     /**
-     * Reject a photo-less punch when the user's resolved attendance methods ALL
-     * require a verification photo (geo-polygon / route-waypoint).
-     *
-     * Conservative by design: if the user holds ANY non-photo method (wifi/IP,
-     * QR, biometric), the punch is allowed through with no photo — they may have
-     * used that method. Photo is therefore never blanket-required, and the whole
-     * check is behind a config kill-switch for staged rollout.
+     * Reject mobile employee punches without a valid image; biometric requests are
+     * generated internally and do not have a phone camera photo.
      */
     private function guardRequiredPhoto($user, Request $request): ?array
     {
-        if (! config('attendance.require_photo_for_field_methods', true)) {
+        $isMobilePunch = $request->is('api/v1/attendance/punch')
+            || $request->attributes->get('sync_capture') === true;
+
+        if (! $isMobilePunch) {
             return null;
         }
 
-        $types = method_exists($user, 'resolvedAttendanceTypes')
-            ? $user->resolvedAttendanceTypes()
-            : collect();
+        $isInternalBiometricPunch = $request->path() === 'biometric/punch'
+            && in_array($request->input('source'), ['biometric', 'device'], true);
 
-        if ($types->isEmpty()) {
-            return null;
-        }
-
-        $allRequirePhoto = $types->every(fn ($type) => $type && $this->typeRequiresPhoto($type));
-        if (! $allRequirePhoto) {
+        if ($isInternalBiometricPunch) {
             return null;
         }
 
         $photo = $request->input('photo');
-        if (is_string($photo) && trim($photo) !== '') {
+        if (is_string($photo) && $this->decodePhotoData($photo) !== null) {
             return null;
         }
 
         try {
-            Log::warning('Attendance punch rejected: verification photo required but absent', [
+            Log::warning('Attendance punch rejected: valid verification photo required but absent', [
                 'user_id' => $user->id,
                 'ip' => $request->ip(),
             ]);
@@ -661,66 +651,70 @@ class AttendancePunchService
 
         return [
             'status' => 'error',
-            'message' => 'A verification photo is required for this attendance method. Please capture a photo and try again.',
+            'message' => 'A valid attendance photo is required. Please capture a photo and try again.',
             'code' => 422,
         ];
     }
 
     /**
-     * Whether an attendance type structurally requires a capture photo.
-     * Mirrors the geo_polygon / route_waypoint taxonomy used by handlePhotoUpload()
-     * and the team-locations `requires_photo` flag.
+     * @return array{extension: string, bytes: string}|null
      */
-    private function typeRequiresPhoto($type): bool
+    private function decodePhotoData(string $photoData): ?array
     {
-        $baseSlug = preg_replace('/_\d+$/', '', (string) ($type->slug ?? ''));
+        if (! preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+\/=]+)$/', trim($photoData), $matches)) {
+            return null;
+        }
 
-        return in_array($baseSlug, ['geo_polygon', 'route_waypoint'], true);
+        $bytes = base64_decode($matches[2], true);
+
+        if (! is_string($bytes) || $bytes === '' || strlen($bytes) > 5 * 1024 * 1024) {
+            return null;
+        }
+
+        $image = getimagesizefromstring($bytes);
+        $extensions = [
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+        ];
+        $extension = is_array($image) ? ($extensions[$image['mime'] ?? ''] ?? null) : null;
+        $declaredMime = strtolower($matches[1]) === 'jpg' ? 'image/jpeg' : 'image/'.strtolower($matches[1]);
+
+        if ($extension === null || $declaredMime !== ($image['mime'] ?? null)) {
+            return null;
+        }
+
+        return [
+            'extension' => $extension,
+            'bytes' => $bytes,
+        ];
     }
 
     /**
      * Handle photo upload using Media Library
      */
-    private function handlePhotoUpload(Attendance $attendance, Request $request, string $collection, $user): void
+    private function handlePhotoUpload(Attendance $attendance, Request $request, string $collection): void
     {
         $photoData = $request->input('photo');
 
-        if (! $photoData) {
+        if (! is_string($photoData) || $photoData === '') {
             return;
         }
 
         try {
-            $attendanceType = method_exists($user, 'resolvedAttendanceType')
-                ? $user->resolvedAttendanceType()
-                : ($user->attendanceType ?? null);
-
-            $baseSlug = $attendanceType ? preg_replace('/_\d+$/', '', $attendanceType->slug) : null;
-            if ($baseSlug && ! in_array($baseSlug, ['geo_polygon', 'route_waypoint'])) {
+            $image = $this->decodePhotoData($photoData);
+            if ($image === null) {
                 return;
             }
 
-            if (! preg_match('/^data:image\/(\w+);base64,/', $photoData, $matches)) {
-                return;
-            }
-
-            $extension = $matches[1];
-            $photoDataPart = substr($photoData, strpos($photoData, ',') + 1);
-            $bytes = base64_decode($photoDataPart);
-
-            if ($bytes === false) {
-                Log::warning('Failed to decode base64 photo data');
-
-                return;
-            }
-
-            $filename = 'attendance_'.$attendance->id.'_'.$collection.'_'.time().'.'.$extension;
+            $filename = 'attendance_'.$attendance->id.'_'.$collection.'_'.time().'.'.$image['extension'];
             $tempDir = storage_path('app/temp');
             if (! file_exists($tempDir)) {
                 mkdir($tempDir, 0755, true);
             }
 
             $tempPath = $tempDir.DIRECTORY_SEPARATOR.$filename;
-            file_put_contents($tempPath, $bytes);
+            file_put_contents($tempPath, $image['bytes']);
 
             if (method_exists($attendance, 'addMedia')) {
                 $attendance->addMedia($tempPath)

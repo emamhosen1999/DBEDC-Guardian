@@ -6,6 +6,9 @@ use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
+use App\Services\Attachments\AttachmentRejected;
+use App\Services\Attachments\AttachmentRequirement;
+use App\Services\Attachments\AttachmentService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -86,16 +89,16 @@ class LeaveCrudService
      */
     private function assertAttachmentRequirement(?LeaveSetting $setting, float $days, bool $hasAttachment): void
     {
-        $message = app(\App\Services\Attachments\AttachmentRequirement::class)->leaveMessage($setting, $days);
+        $message = app(AttachmentRequirement::class)->leaveMessage($setting, $days);
         if ($message !== null && ! $hasAttachment) {
-            throw new \App\Services\Attachments\AttachmentRejected($message, 'required');
+            throw new AttachmentRejected($message, 'required');
         }
     }
 
     /**
-     * Balance-enforcement gate. If the (user, type, year) balance is untracked,
-     * lazily seed it from the accrual policy so enforcement is never silently
-     * dormant; a type that still has no ledger (no accrual config) is logged.
+     * Balance-enforcement gate. Lazily seed configured accruals even when the
+     * ledger already has consumption rows, so partial ledgers cannot understate
+     * the available balance.
      *
      * @throws \RuntimeException 422 on insufficient balance
      */
@@ -107,8 +110,7 @@ class LeaveCrudService
 
         $year = (int) $fromDate->year;
 
-        if (! $this->ledger->isTracked($userId, $leaveTypeId, $year)
-            && config('leave.auto_seed_ledger', true)) {
+        if (config('leave.auto_seed_ledger', true)) {
             app(LeaveAccrualService::class)->seedFor($userId, $year);
         }
 
@@ -156,12 +158,15 @@ class LeaveCrudService
             $serverDays = $this->dayCalculator->compute(
                 (string) $data['user_id'], $fromDate, $toDate, $isHalfDay
             );
+            if ($serverDays <= 0) {
+                throw new \RuntimeException('Selected dates do not include a working day.', 422);
+            }
 
             // Request-time eligibility (gender / minimum service).
             $this->assertEligible($leaveSetting, (string) $data['user_id'], $fromDate);
 
             // Supporting-document gate (the type's rule), and every staged file must be clear.
-            $attachments = app(\App\Services\Attachments\AttachmentService::class);
+            $attachments = app(AttachmentService::class);
             $staged = $attachments->resolve((array) ($data['attachmentTokens'] ?? []), (string) ($data['attachmentActor'] ?? $data['user_id']));
             $this->assertAttachmentRequirement($leaveSetting, $serverDays, $staged->isNotEmpty() || (bool) ($data['hasAttachment'] ?? false));
 
@@ -196,7 +201,9 @@ class LeaveCrudService
                 $this->postConsumption($leave->fresh());
             } else {
                 // Build and submit approval chain
-                $this->approvalService->submitForApproval($leave);
+                if (! $this->approvalService->submitForApproval($leave)) {
+                    throw new \RuntimeException('Unable to submit leave request for approval.', 500);
+                }
             }
 
             $this->audit->record('create', $leave->id, null, $leave->fresh()->toArray());
@@ -213,6 +220,11 @@ class LeaveCrudService
         return DB::transaction(function () use ($leaveId, $data) {
             $leave = Leave::lockForUpdate()->findOrFail($leaveId);
             $before = $leave->toArray();
+            $currentStatus = strtolower((string) $leave->status);
+
+            if (in_array($currentStatus, ['approved', 'rejected', 'declined', 'cancelled'], true)) {
+                throw new \RuntimeException('This leave request can no longer be updated.', 422);
+            }
 
             // Parse dates correctly for consistent format
             $fromDate = Carbon::parse($data['fromDate']);
@@ -242,23 +254,19 @@ class LeaveCrudService
             $serverDays = $this->dayCalculator->compute(
                 (string) $data['user_id'], $fromDate, $toDate, $isHalfDay
             );
-
-            // If the existing leave was approved, free its consumed days before the
-            // balance check (so editing an approved leave doesn't double-count it).
-            $wasApproved = $leave->status === 'approved';
-            if ($wasApproved) {
-                $this->ledger->reverseConsumption($leaveId, 'Leave edited');
+            if ($serverDays <= 0) {
+                throw new \RuntimeException('Selected dates do not include a working day.', 422);
             }
 
             // Request-time eligibility (gender / minimum service).
             $this->assertEligible($leaveSetting, (string) $data['user_id'], $fromDate);
 
             // Supporting-document gate (counts the current attachments on the record and any newly staged ones).
-            $attachments = app(\App\Services\Attachments\AttachmentService::class);
+            $attachments = app(AttachmentService::class);
             $staged = $attachments->resolve((array) ($data['attachmentTokens'] ?? []), (string) ($data['attachmentActor'] ?? $data['user_id']));
             $have = $leave->currentAttachments()->count();
             if ($have + $staged->count() > (int) config('attachments.limits.max_files')) {
-                throw new \App\Services\Attachments\AttachmentRejected(__('attachments.errors.too_many_files', ['max' => config('attachments.limits.max_files')]), 'too_many_files');
+                throw new AttachmentRejected(__('attachments.errors.too_many_files', ['max' => config('attachments.limits.max_files')]), 'too_many_files');
             }
             $this->assertAttachmentRequirement($leaveSetting, $serverDays, $have > 0 || $staged->isNotEmpty() || (bool) ($data['hasAttachment'] ?? false));
 
@@ -266,7 +274,9 @@ class LeaveCrudService
             // untracked) unless the type allows negative.
             $this->assertSufficientBalance($leaveSetting, (string) $data['user_id'], (int) $leaveTypeId, $fromDate, $serverDays);
 
-            $newStatus = $data['status'] ?? $leave->status;
+            $newStatus = $leaveSetting && (! $leaveSetting->requires_approval || $leaveSetting->auto_approve)
+                ? 'approved'
+                : 'pending';
             $leave->update([
                 'user_id' => $data['user_id'],
                 'leave_type' => $leaveTypeId,
@@ -277,6 +287,9 @@ class LeaveCrudService
                 'half_day_session' => $halfDaySession,
                 'reason' => $data['leaveReason'],
                 'status' => $newStatus,
+                'approved_at' => $newStatus === 'approved' ? now() : null,
+                'approval_chain' => $newStatus === 'approved' ? null : $leave->approval_chain,
+                'current_approval_level' => $newStatus === 'approved' ? 0 : $leave->current_approval_level,
             ]);
 
             if ($staged->isNotEmpty()) {
@@ -286,6 +299,10 @@ class LeaveCrudService
             // Re-post consumption for the new amount if the leave is (still) approved.
             if ($newStatus === 'approved') {
                 $this->postConsumption($leave->fresh());
+            } elseif ($newStatus === 'pending') {
+                if (! $this->approvalService->submitForApproval($leave->fresh())) {
+                    throw new \RuntimeException('Unable to resubmit leave request for approval.', 500);
+                }
             }
 
             $this->audit->record('update', $leave->id, $before, $leave->fresh()->toArray());
@@ -372,7 +389,7 @@ class LeaveCrudService
 
             $status = strtolower((string) $leave->status);
 
-            if (in_array($status, ['cancelled', 'rejected'], true)) {
+            if (in_array($status, ['cancelled', 'rejected', 'declined'], true)) {
                 throw new \RuntimeException('This leave request can no longer be cancelled.', 422);
             }
 
@@ -411,9 +428,10 @@ class LeaveCrudService
             $leave = Leave::lockForUpdate()->findOrFail($leaveId);
             $before = $leave->toArray();
 
-            // Free any consumed balance before removing the leave.
-            if ($leave->status === 'approved') {
-                $this->ledger->reverseConsumption($leaveId, 'Leave deleted');
+            if (strtolower((string) $leave->status) === 'approved') {
+                throw new \RuntimeException(
+                    'Approved leave cannot be deleted. Cancel it through the leave cancellation workflow.', 422
+                );
             }
 
             $deleted = $leave->delete();

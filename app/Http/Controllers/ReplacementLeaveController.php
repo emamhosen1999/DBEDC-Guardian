@@ -31,6 +31,15 @@ class ReplacementLeaveController extends Controller
         return response()->json(['success' => true, 'message' => 'Replacement leave requested.', 'data' => $this->present($r, $request)], 201);
     }
 
+    /** Can this date (and length, and chosen credit) be requested? The same rules as store(), without saving. */
+    public function check(Request $request): JsonResponse
+    {
+        $data = $request->validate(['date' => 'required|date', 'days' => 'required|in:0.5,1', 'credit_id' => 'nullable|integer']);
+        [$date, $days, $allocations] = $this->service->check((string) $request->user()->employee_id, $data);
+
+        return response()->json(['success' => true, 'data' => ['ok' => true, 'date' => $date->toDateString(), 'days' => $days, 'allocations' => $allocations]]);
+    }
+
     public function mine(Request $request): JsonResponse
     {
         $rows = ReplacementLeaveRequest::with('media')->where('user_id', (string) $request->user()->employee_id)->orderByDesc('id')->get();

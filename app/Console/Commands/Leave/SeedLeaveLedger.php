@@ -39,12 +39,21 @@ class SeedLeaveLedger extends Command
             $accruals += $accrual->accrueMonthly($year, $m, $userId, $dryRun);
         }
 
-        // 2. Consumption for each approved leave in the year (idempotent: skip if already consumed).
+        // 2. Consume approved leaves only when both relational records exist.
         $consumptions = 0;
-        $leaves = Leave::query()
+        $approvedLeaves = Leave::query()
             ->whereYear('from_date', $year)
-            ->where('status', 'approved')
-            ->when($userId, fn ($q) => $q->where('user_id', $userId))
+            ->whereRaw('LOWER(status) = ?', ['approved'])
+            ->when($userId, fn ($query) => $query->where('user_id', $userId));
+        $skippedOrphans = (clone $approvedLeaves)
+            ->where(function ($query) {
+                $query->whereDoesntHave('employee')
+                    ->orWhereDoesntHave('leaveSetting');
+            })
+            ->count();
+        $leaves = $approvedLeaves
+            ->whereHas('employee')
+            ->whereHas('leaveSetting')
             ->get();
 
         foreach ($leaves as $leave) {
@@ -59,7 +68,7 @@ class SeedLeaveLedger extends Command
             $consumptions++;
         }
 
-        $this->info("Seeded year {$year}: grants={$grants}, accruals={$accruals}, consumptions={$consumptions}".($dryRun ? ' (dry-run)' : ''));
+        $this->info("Seeded year {$year}: grants={$grants}, accruals={$accruals}, consumptions={$consumptions}, skipped_orphans={$skippedOrphans}".($dryRun ? ' (dry-run)' : ''));
 
         return Command::SUCCESS;
     }

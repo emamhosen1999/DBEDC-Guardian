@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\HRM\Holiday;
 use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
@@ -156,6 +157,82 @@ class LeaveBalanceTest extends TestCase
         $this->assertEquals('sick', strtolower($leave->leaveSetting->type ?? 'sick'));
     }
 
+    public function test_leave_range_can_span_a_holiday_without_charging_that_day(): void
+    {
+        $user = User::factory()->create();
+        $setting = LeaveSetting::create([
+            'type' => 'Annual',
+            'days' => 5,
+            'requires_approval' => false,
+            'auto_approve' => false,
+        ]);
+        $fromDate = now()->addMonths(2)->startOfMonth()->addDays(10);
+        $holidayDate = $fromDate->copy()->addDay();
+
+        Holiday::create([
+            'title' => 'Public holiday',
+            'from_date' => $holidayDate->toDateString(),
+            'to_date' => $holidayDate->toDateString(),
+            'is_active' => true,
+        ]);
+        $this->seedOpening($user->id, $setting->id, (int) $fromDate->year, 5);
+
+        $leave = $this->makeService(
+            $this->getMockBuilder(LeaveApprovalService::class)
+                ->disableOriginalConstructor()
+                ->getMock()
+        )->createLeave([
+            'user_id' => $user->id,
+            'leaveType' => 'Annual',
+            'fromDate' => $fromDate->toDateString(),
+            'toDate' => $fromDate->copy()->addDays(2)->toDateString(),
+            'daysCount' => 3,
+            'leaveReason' => 'Leave spanning a public holiday',
+        ]);
+
+        $this->assertEquals(2.0, (float) $leave->no_of_days);
+        $this->assertSame(
+            3.0,
+            app(LeaveLedgerService::class)->balance($user->id, $setting->id, (int) $fromDate->year)
+        );
+    }
+
+    public function test_leave_covering_only_a_holiday_is_rejected_for_zero_chargeable_days(): void
+    {
+        $user = User::factory()->create();
+        LeaveSetting::create([
+            'type' => 'Annual',
+            'days' => 5,
+            'requires_approval' => false,
+            'auto_approve' => false,
+        ]);
+        $holidayDate = now()->addMonths(2)->startOfMonth()->addDays(10);
+
+        Holiday::create([
+            'title' => 'Public holiday',
+            'from_date' => $holidayDate->toDateString(),
+            'to_date' => $holidayDate->toDateString(),
+            'is_active' => true,
+        ]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionCode(422);
+        $this->expectExceptionMessage('Selected dates do not include a working day.');
+
+        $this->makeService(
+            $this->getMockBuilder(LeaveApprovalService::class)
+                ->disableOriginalConstructor()
+                ->getMock()
+        )->createLeave([
+            'user_id' => $user->id,
+            'leaveType' => 'Annual',
+            'fromDate' => $holidayDate->toDateString(),
+            'toDate' => $holidayDate->toDateString(),
+            'daysCount' => 1,
+            'leaveReason' => 'Holiday only',
+        ]);
+    }
+
     public function test_overlapping_leave_creation_is_rejected()
     {
         $user = User::factory()->create();
@@ -224,7 +301,7 @@ class LeaveBalanceTest extends TestCase
             'to_date' => now()->startOfYear()->addDays(16)->toDateString(),
             'no_of_days' => 2,
             'reason' => 'Second leave',
-            'status' => 'approved',
+            'status' => 'pending',
         ]);
 
         $approvalMock = $this->getMockBuilder(LeaveApprovalService::class)

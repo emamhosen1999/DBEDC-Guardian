@@ -4,11 +4,12 @@ namespace App\Services\Dashboard\Widgets;
 
 use App\Models\HRM\Attendance;
 use App\Models\HRM\Leave;
-use App\Models\HRM\OvertimeRequest;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
+use App\Services\Attendance\OvertimeTotals;
 use App\Services\Dashboard\AttendanceTrend;
 use App\Services\Dashboard\DashboardWidget;
+use App\Services\Leave\LeaveDayCalculator;
 use App\Support\Attendance\AttendanceSymbol;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
@@ -109,18 +110,24 @@ final class MyAttendanceMonth extends DashboardWidget
             ->whereRaw('LOWER(status) = ?', ['approved'])
             ->where('from_date', '<', $monthEnd->copy()->addDay()->toDateString())
             ->where('to_date', '>=', $monthStart->toDateString())
-            ->get(['id', 'from_date', 'to_date', 'no_of_days'])
-            ->sum(function (Leave $leave) use ($monthStart, $monthEnd): float {
+            ->get(['id', 'from_date', 'to_date', 'no_of_days', 'is_half_day'])
+            ->sum(function (Leave $leave) use ($me, $monthStart, $monthEnd): float {
                 $from = Carbon::parse($leave->from_date)->startOfDay();
                 $to = Carbon::parse($leave->to_date)->startOfDay();
-                $overlap = max($from, $monthStart)->diffInDays(min($to, $monthEnd)) + 1;
+                $overlapStart = $from->max($monthStart);
+                $overlapEnd = $to->min($monthEnd);
 
-                return (float) min((float) $leave->no_of_days, $overlap);
+                return app(LeaveDayCalculator::class)->compute(
+                    (string) $me,
+                    $overlapStart,
+                    $overlapEnd,
+                    (bool) $leave->is_half_day || (float) $leave->no_of_days === 0.5
+                );
             });
 
-        $overtimeMinutes = (int) $this->between(OvertimeRequest::query()->where('user_id', $me), 'date', $monthStart, $monthEnd)
-            ->where('status', 'approved')
-            ->sum('requested_minutes');
+        // Approved overtime: hourly claims in hours, day claims in days (one definition, OvertimeTotals).
+        $ot = app(OvertimeTotals::class)->forEmployee((string) $me, $monthStart, $monthEnd);
+        $overtimeMinutes = (int) $ot['minutes'];
 
         $missingOut = (int) ($attendance->missing_out ?? 0);
 
@@ -157,7 +164,8 @@ final class MyAttendanceMonth extends DashboardWidget
                 $this->stat('present_days', 'Days worked', (int) ($attendance->present_days ?? 0), 'good', 'attendance-employee', '/my-attendance'),
                 $this->stat('leave_days', 'Leave taken', round($leaveDays, 1), 'info', 'leaves-employee', '/leaves'),
                 $this->stat('missing_punchout', 'Missing punch-out', $missingOut, $this->toneFor($missingOut), 'attendance-employee', '/my-requests'),
-                $this->stat('overtime_hours', 'Approved overtime (h)', round($overtimeMinutes / 60, 1), 'neutral', 'attendance-employee', '/my-requests'),
+                $this->stat('overtime_hours', 'Approved overtime (hours)', round($overtimeMinutes / 60, 1), 'neutral', 'attendance-employee', '/my-requests'),
+                $this->stat('overtime_days', 'Approved overtime (days)', round((float) $ot['days'], 1), 'neutral', 'attendance-employee', '/my-requests'),
             ],
         ];
     }

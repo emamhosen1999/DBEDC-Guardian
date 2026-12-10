@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\HRM\Department;
 use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
@@ -178,6 +179,99 @@ class LeaveModuleTest extends TestCase
     }
 
     /** @test */
+    public function updating_a_leave_cannot_transfer_it_to_another_employee()
+    {
+        $this->actingAs($this->user);
+        $otherUser = User::factory()->create();
+        $leave = Leave::factory()->create([
+            'user_id' => $this->user->id,
+            'leave_type' => $this->leaveSetting->id,
+            'status' => 'New',
+        ]);
+
+        $response = $this->postJson(route('leave-update'), [
+            'id' => $leave->id,
+            'user_id' => $otherUser->id,
+            'leaveType' => $this->leaveSetting->type,
+            'fromDate' => now()->addDays(10)->format('Y-m-d'),
+            'toDate' => now()->addDays(12)->format('Y-m-d'),
+            'leaveReason' => 'Updated without changing ownership.',
+        ]);
+
+        $response->assertOk();
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leave->id,
+            'user_id' => $this->user->id,
+        ]);
+    }
+
+    /** @test */
+    public function a_leave_manager_cannot_edit_requests_outside_their_department_scope()
+    {
+        $department = Department::factory()->create();
+        $otherDepartment = Department::factory()->create();
+        $manager = User::factory()->create(['department_id' => $department->id]);
+        $department->update(['manager_id' => $manager->employee_id]);
+        $employee = User::factory()->create(['department_id' => $otherDepartment->id]);
+        $leave = Leave::factory()->create([
+            'user_id' => $employee->id,
+            'leave_type' => $this->leaveSetting->id,
+            'status' => 'pending',
+        ]);
+        Permission::findOrCreate('leaves.manage', 'web');
+        $manager->givePermissionTo('leaves.manage');
+
+        $response = $this->actingAs($manager)->postJson(route('leave-update'), [
+            'id' => $leave->id,
+            'user_id' => $employee->id,
+            'leaveType' => $this->leaveSetting->type,
+            'fromDate' => now()->addDays(10)->format('Y-m-d'),
+            'toDate' => now()->addDays(12)->format('Y-m-d'),
+            'leaveReason' => 'Out-of-scope update.',
+        ]);
+
+        $response->assertForbidden();
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leave->id,
+            'status' => 'pending',
+        ]);
+    }
+
+    /** @test */
+    public function an_approved_leave_cannot_be_edited_or_deleted_through_self_service()
+    {
+        $this->actingAs($this->user);
+        $leave = Leave::factory()->create([
+            'user_id' => $this->user->id,
+            'leave_type' => $this->leaveSetting->id,
+            'status' => 'approved',
+        ]);
+
+        $updateResponse = $this->postJson(route('leave-update'), [
+            'id' => $leave->id,
+            'user_id' => $this->user->id,
+            'leaveType' => $this->leaveSetting->type,
+            'fromDate' => now()->addDays(10)->format('Y-m-d'),
+            'toDate' => now()->addDays(12)->format('Y-m-d'),
+            'leaveReason' => 'This change must be rejected.',
+        ]);
+
+        $updateResponse->assertStatus(422);
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leave->id,
+            'status' => 'approved',
+        ]);
+
+        $deleteResponse = $this->deleteJson(route('leave-delete'), ['id' => $leave->id]);
+
+        $deleteResponse->assertStatus(422);
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leave->id,
+            'status' => 'approved',
+        ]);
+    }
+
+    /** @test */
     public function it_can_delete_a_leave_application()
     {
         $this->actingAs($this->user);
@@ -185,6 +279,7 @@ class LeaveModuleTest extends TestCase
         $leave = Leave::factory()->create([
             'user_id' => $this->user->id,
             'leave_type' => $this->leaveSetting->id,
+            'status' => 'pending',
         ]);
 
         $response = $this->deleteJson(route('leave-delete'), [
@@ -318,5 +413,18 @@ class LeaveModuleTest extends TestCase
 
         $this->assertEquals(3.0, $response->json('balances.casual.used'));
         $this->assertEquals(15.0, $response->json('balances.casual.total'));
+    }
+
+    /** @test */
+    public function leave_view_permission_can_read_scoped_leave_list_and_stats_without_self_service_permission(): void
+    {
+        $manager = User::factory()->create();
+        $manager->givePermissionTo(Permission::findOrCreate('leaves.view'));
+
+        $this->actingAs($manager);
+
+        $this->getJson(route('leaves.paginate'))->assertOk();
+        $this->getJson(route('leaves.stats'))->assertOk();
+        $this->postJson(route('leave-add'), [])->assertForbidden();
     }
 }

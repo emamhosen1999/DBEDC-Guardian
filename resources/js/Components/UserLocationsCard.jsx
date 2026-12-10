@@ -186,7 +186,11 @@ export const UserLocationsCard = React.memo(({ selectedDate, updateMap }) => {
     // Handlers for Officer Actions
     const handleSelectOfficer = useCallback((officer) => {
         setSelectedUserId(officer.user_id);
-        const loc = officer.punchin_location || officer.punchout_location || officer.location;
+        const latestCycle = Array.isArray(officer.cycles) ? officer.cycles.at(-1) : null;
+        const latestTracePoint = Array.isArray(latestCycle?.location_trace)
+            ? latestCycle.location_trace.at(-1)
+            : null;
+        const loc = officer.punchout_location || latestTracePoint || officer.punchin_location || officer.location;
         if (loc && loc.lat && loc.lng) {
             setFlyToCoords([parseFloat(loc.lat), parseFloat(loc.lng)]);
         }

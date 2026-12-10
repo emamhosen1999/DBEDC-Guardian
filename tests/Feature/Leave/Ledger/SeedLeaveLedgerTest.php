@@ -26,4 +26,30 @@ class SeedLeaveLedgerTest extends TestCase
         $this->artisan('leave:seed-ledger', ['year' => 2026])->assertExitCode(0); // idempotent
         $this->assertSame(7.0, app(LeaveLedgerService::class)->balance($u->id, $t->id, 2026));
     }
+
+    /** @test */
+    public function seeding_skips_approved_leaves_with_orphaned_leave_types(): void
+    {
+        $user = User::factory()->create(['date_of_joining' => '2020-01-01']);
+        $leaveType = LeaveSetting::create(['type' => 'Legacy', 'days' => 5]);
+        $leave = Leave::create([
+            'user_id' => $user->id,
+            'leave_type' => $leaveType->id,
+            'from_date' => '2026-02-10',
+            'to_date' => '2026-02-10',
+            'no_of_days' => 1,
+            'reason' => 'Legacy approved leave',
+            'status' => 'approved',
+        ]);
+        $leaveType->delete();
+
+        $this->artisan('leave:seed-ledger', ['year' => 2026, '--dry-run' => true])
+            ->expectsOutputToContain('skipped_orphans=1')
+            ->assertExitCode(0);
+
+        $this->assertDatabaseMissing('leave_ledger', [
+            'source_type' => 'leave',
+            'source_id' => $leave->id,
+        ]);
+    }
 }

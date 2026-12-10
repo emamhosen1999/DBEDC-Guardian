@@ -25,15 +25,27 @@ class LeaveDayCalculator
 
     public function compute(string $userId, CarbonInterface $from, CarbonInterface $to, bool $isHalfDay = false): float
     {
+        return array_sum($this->computeByMonth($userId, $from, $to, $isHalfDay));
+    }
+
+    /**
+     * @return array<int, float> Working leave days keyed by calendar month number
+     */
+    public function computeByMonth(
+        string $userId,
+        CarbonInterface $from,
+        CarbonInterface $to,
+        bool $isHalfDay = false
+    ): array {
         $start = $from->copy()->startOfDay();
         $end = $to->copy()->startOfDay();
         if ($end->lessThan($start)) {
-            return 0.0;
+            return [];
         }
 
         $holidays = $this->holidayService->forRange($start, $end->copy()->endOfDay());
 
-        $workingDays = 0;
+        $workingDaysByMonth = [];
         for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
             if ($this->isHoliday($date, $holidays)) {
                 continue;
@@ -41,15 +53,17 @@ class LeaveDayCalculator
             if (! $this->scheduleResolver->resolve($userId, $date)->isWorkingDay) {
                 continue;
             }
-            $workingDays++;
+            $month = (int) $date->month;
+            $workingDaysByMonth[$month] = ($workingDaysByMonth[$month] ?? 0.0) + 1.0;
         }
 
         if ($isHalfDay) {
-            // Half-day only applies to a single-date request; 0.5 if that day counts, else 0.
-            return $workingDays > 0 ? 0.5 : 0.0;
+            $firstWorkingMonth = array_key_first($workingDaysByMonth);
+
+            return $firstWorkingMonth === null ? [] : [$firstWorkingMonth => 0.5];
         }
 
-        return (float) $workingDays;
+        return $workingDaysByMonth;
     }
 
     private function isHoliday(CarbonInterface $date, $holidays): bool

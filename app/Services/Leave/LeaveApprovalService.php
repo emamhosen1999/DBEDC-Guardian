@@ -110,6 +110,8 @@ class LeaveApprovalService
                 $leave->update([
                     'status' => 'approved',
                     'approved_at' => now(),
+                    'approval_chain' => null,
+                    'current_approval_level' => 0,
                 ]);
 
                 // An approved leave must consume balance — this path previously

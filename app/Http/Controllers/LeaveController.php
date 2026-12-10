@@ -10,6 +10,8 @@ use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
+use App\Services\Attachments\AttachmentAccess;
+use App\Services\Attachments\AttachmentService;
 use App\Services\Leave\LeaveApprovalService;
 use App\Services\Leave\LeaveCrudService;
 use App\Services\Leave\LeaveOverlapService;
@@ -20,6 +22,7 @@ use App\Services\Realtime\RealtimeSignal;
 use App\Traits\HandlesApiExceptions;
 use Barryvdh\DomPDF\Facade\Pdf as PDF;
 use Carbon\Carbon;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
@@ -187,7 +190,7 @@ class LeaveController extends Controller
                 return response()->json([
                     'success' => false,
                     'error' => $overlapError,
-                    'message' => 'Leave dates overlap with existing leave or holiday',
+                    'message' => 'Leave dates overlap with an existing leave request',
                 ], 422);
             }
 
@@ -255,19 +258,35 @@ class LeaveController extends Controller
         try {
             $leaveId = $request->input('id');
             $existing = Leave::findOrFail($leaveId);
+            $actor = $this->actor();
+            $isOwner = (string) $existing->user_id === (string) $actor->id;
 
-            // Only owner or a user with approve/manage permission may update arbitrary leaves
-            $isLeaveManager = Auth::user()->can('leaves.approve')
-                || Auth::user()->can('leaves.manage')
-                || Auth::user()->hasAnyRole(['Super Administrator', 'Super Admin', 'Administrator', 'Admin', 'HR Manager']);
+            $isLeaveManager = $actor->can('leaves.approve')
+                || $actor->can('leaves.manage')
+                || $actor->hasAnyRole(['Super Administrator', 'Super Admin', 'Administrator', 'Admin', 'HR Manager']);
 
-            if ($existing->user_id !== Auth::id() && ! $isLeaveManager) {
+            if (! $isOwner && (! $isLeaveManager || ! $this->scope()->canActOn($actor, (string) $existing->user_id))) {
                 return response()->json(['error' => 'Unauthorized to update this leave'], 403);
             }
 
+            if (in_array(strtolower((string) $existing->status), ['approved', 'rejected', 'declined', 'cancelled'], true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This leave request can no longer be updated. Cancel it and submit a new request.',
+                ], 422);
+            }
+
+            // The employee attached to an existing request is immutable; client-supplied
+            // user_id must not transfer ownership or change the validation target.
+            $request->merge([
+                'user_id' => $existing->user_id,
+                'status' => null,
+            ]);
+            $this->validationService->validateLeaveRequest($request)->validate();
+
             $leaveReason = trim((string) $request->input('leaveReason', $existing->reason));
             $safeData = [
-                'user_id' => $request->input('user_id', $existing->user_id),
+                'user_id' => $existing->user_id,
                 'leaveType' => $request->input('leaveType'),
                 'fromDate' => $request->input('fromDate'),
                 'toDate' => $request->input('toDate'),
@@ -291,7 +310,7 @@ class LeaveController extends Controller
                 return response()->json([
                     'success' => false,
                     'error' => $overlapError,
-                    'message' => 'Leave dates overlap with existing leave or holiday',
+                    'message' => 'Leave dates overlap with an existing leave request',
                 ], 422);
             }
 
@@ -321,9 +340,20 @@ class LeaveController extends Controller
                 'leavesData' => $leaveData['leavesData'],
                 'departments' => $this->scope()->applyToDepartments(Department::query(), $this->actor())->get(['id', 'name']),
             ], 200);
-        } catch (ValidationException|ModelNotFoundException|\Illuminate\Auth\Access\AuthorizationException|HttpExceptionInterface $e) {
+        } catch (ValidationException|ModelNotFoundException|AuthorizationException|HttpExceptionInterface $e) {
             // A refused or invalid request answers 4xx — never a generic 500.
             throw $e;
+        } catch (\RuntimeException $e) {
+            $status = in_array($e->getCode(), [403, 422], true) ? (int) $e->getCode() : 500;
+            if ($status === 500) {
+                report($e);
+            }
+
+            return response()->json([
+                'success' => false,
+                'error' => $e->getMessage() ?: 'An error occurred while updating the leave.',
+                'message' => $e->getMessage() ?: 'An error occurred while updating the leave.',
+            ], $status);
         } catch (\Throwable $e) {
             report($e);
 
@@ -376,7 +406,7 @@ class LeaveController extends Controller
         ]);
         $tokens = (array) $request->input('attachment_tokens', []);
         foreach ((array) $request->file('attachments', []) as $file) {
-            $tokens[] = app(\App\Services\Attachments\AttachmentService::class)->stageUpload($file, (string) Auth::id())->token;
+            $tokens[] = app(AttachmentService::class)->stageUpload($file, (string) Auth::id())->token;
         }
 
         return $tokens;
@@ -389,12 +419,12 @@ class LeaveController extends Controller
     {
         $leave = Leave::findOrFail($id);
 
-        abort_unless(app(\App\Services\Attachments\AttachmentAccess::class)->canView(Auth::user(), $leave), 403, 'Unauthorized to view this attachment.');
+        abort_unless(app(AttachmentAccess::class)->canView(Auth::user(), $leave), 403, 'Unauthorized to view this attachment.');
 
         $media = $leave->getMedia('attachments')->firstWhere('id', (int) $mediaId);
         abort_unless($media, 404);
 
-        return redirect(app(\App\Services\Attachments\AttachmentAccess::class)->link($media, false, 5));
+        return redirect(app(AttachmentAccess::class)->link($media, false, 5));
     }
 
     /**
@@ -461,9 +491,21 @@ class LeaveController extends Controller
             $this->validationService->validateDeleteRequest($request);
             $leaveId = $request->input('id');
             $existing = Leave::findOrFail($leaveId);
+            $actor = $this->actor();
+            $isOwner = (string) $existing->user_id === (string) $actor->id;
+            $isLeaveManager = $actor->can('leaves.approve')
+                || $actor->can('leaves.manage')
+                || $actor->hasAnyRole(['Super Administrator', 'Super Admin', 'Administrator', 'Admin', 'HR Manager']);
 
-            if ($existing->user_id !== Auth::id() && ! Auth::user()->can('leaves.approve') && ! Auth::user()->can('leaves.manage')) {
+            if (! $isOwner && (! $isLeaveManager || ! $this->scope()->canActOn($actor, (string) $existing->user_id))) {
                 return response()->json(['error' => 'Unauthorized to delete this leave'], 403);
+            }
+
+            if (strtolower((string) $existing->status) === 'approved') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Approved leave cannot be deleted. Cancel it through the leave cancellation workflow.',
+                ], 422);
             }
 
             $this->crudService->deleteLeave($leaveId);
@@ -477,9 +519,20 @@ class LeaveController extends Controller
                 'leavesData' => $leaveData['leavesData'],
                 'departments' => $this->scope()->applyToDepartments(Department::query(), $this->actor())->get(['id', 'name']),
             ]);
-        } catch (ValidationException|ModelNotFoundException|\Illuminate\Auth\Access\AuthorizationException|HttpExceptionInterface $e) {
+        } catch (ValidationException|ModelNotFoundException|AuthorizationException|HttpExceptionInterface $e) {
             // A refused or invalid request answers 4xx — never a generic 500.
             throw $e;
+        } catch (\RuntimeException $e) {
+            $status = in_array($e->getCode(), [403, 422], true) ? (int) $e->getCode() : 500;
+            if ($status === 500) {
+                report($e);
+            }
+
+            return response()->json([
+                'success' => false,
+                'error' => $e->getMessage() ?: 'An error occurred while deleting the leave.',
+                'message' => $e->getMessage() ?: 'An error occurred while deleting the leave.',
+            ], $status);
         } catch (\Throwable $e) {
             report($e);
 
@@ -559,7 +612,7 @@ class LeaveController extends Controller
                 'updated_count' => $updatedCount,
                 'total_requested' => count($leaveIds),
             ]);
-        } catch (ValidationException|ModelNotFoundException|\Illuminate\Auth\Access\AuthorizationException|HttpExceptionInterface $e) {
+        } catch (ValidationException|ModelNotFoundException|AuthorizationException|HttpExceptionInterface $e) {
             // A refused or invalid request answers 4xx — never a generic 500.
             throw $e;
         } catch (\Throwable $e) {
@@ -609,7 +662,7 @@ class LeaveController extends Controller
                 'updated_count' => $updatedCount,
                 'total_requested' => count($leaveIds),
             ]);
-        } catch (ValidationException|ModelNotFoundException|\Illuminate\Auth\Access\AuthorizationException|HttpExceptionInterface $e) {
+        } catch (ValidationException|ModelNotFoundException|AuthorizationException|HttpExceptionInterface $e) {
             // A refused or invalid request answers 4xx — never a generic 500.
             throw $e;
         } catch (\Throwable $e) {
@@ -676,7 +729,7 @@ class LeaveController extends Controller
                 'total_requested' => count($leaveIds),
                 'target_status' => $targetStatus,
             ]);
-        } catch (ValidationException|ModelNotFoundException|\Illuminate\Auth\Access\AuthorizationException|HttpExceptionInterface $e) {
+        } catch (ValidationException|ModelNotFoundException|AuthorizationException|HttpExceptionInterface $e) {
             // A refused or invalid request answers 4xx — never a generic 500.
             throw $e;
         } catch (\Throwable $e) {

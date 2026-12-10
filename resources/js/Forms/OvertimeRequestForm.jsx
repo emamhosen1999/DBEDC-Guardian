@@ -9,17 +9,22 @@ import { showToast } from '@/utils/toastUtils';
 const DAY_LABEL = { rest_day: 'Rest day', holiday: 'Holiday' };
 const COMP = { payment: 'Overtime pay', replacement: 'Replacement leave' };
 const fmtDays = (d) => (d === 1 ? '1 day' : `${d} day`);
+const fmtMinutes = (minutes) => {
+    const total = Math.max(0, Math.round(Number(minutes) || 0));
+    const hours = Math.floor(total / 60);
+    const remainder = total % 60;
+    return hours && remainder ? `${hours}h ${remainder}m` : hours ? `${hours}h` : `${remainder}m`;
+};
 
 /**
- * Overtime CLAIM (owner policy): only work on a rostered rest day or a holiday can be claimed, as 1 or 0.5 day, paid or taken
- * as replacement leave (rest days). A clear document is always required. The server decides every rule; this form asks it
- * (check endpoint) so the employee sees the credit and the choices before submitting.
+ * The server decides working-day hourly and rest-day/holiday day-based claims, including eligible amounts, compensation and
+ * document requirements. This form checks eligibility before exposing the matching claim fields.
  *
- * `initial` prefills a day from the "worked, not claimed" list: { date, declared_end_time }.
+ * `initial` prefills a day from the "worked, not claimed" list: { date }.
  */
 export default function OvertimeRequestForm({ open, onOpenChange, onSaved, initial }) {
     const [date, setDate] = useState('');
-    const [endTime, setEndTime] = useState('');
+    const [minutes, setMinutes] = useState('');
     const [compensation, setCompensation] = useState('');
     const [reason, setReason] = useState('');
     const [files, setFiles] = useState([]);
@@ -28,31 +33,54 @@ export default function OvertimeRequestForm({ open, onOpenChange, onSaved, initi
 
     useEffect(() => {
         if (open) {
-            setDate(initial?.date ?? ''); setEndTime(initial?.declared_end_time ?? ''); setCompensation(''); setReason(''); setFiles([]); setErrors({});
+            setDate(initial?.date ?? ''); setMinutes(''); setCompensation(''); setReason(''); setFiles([]); setErrors({});
         }
     }, [open, initial]);
 
     const check = useQuery({
-        queryKey: ['overtime-check', date, endTime],
+        queryKey: ['overtime-check', date],
         enabled: open && !!date,
-        queryFn: () => requestJson('get', '/attendance/overtime/check', { params: { date, declared_end_time: endTime || undefined } }),
+        queryFn: () => requestJson('get', '/attendance/overtime/check', { params: { date } }),
         retry: false,
     });
     const info = check.data;
-    const needsEnd = info?.punch_out_missing;
-    const choices = info?.eligible && info?.credit > 0 ? info.compensations : [];
-    useEffect(() => { if (choices.length && !choices.includes(compensation)) setCompensation(choices.length === 1 ? choices[0] : ''); }, [info]); // eslint-disable-line react-hooks/exhaustive-deps
+    const isHourlyClaim = info?.claim_kind === 'hourly';
+    const choices = !isHourlyClaim && info?.eligible && info?.credit > 0 ? info.compensations : [];
+    useEffect(() => {
+        if (info?.claim_kind === 'hourly') {
+            setMinutes(Number(info.eligible_minutes) > 0 ? String(info.eligible_minutes) : '');
+            setCompensation('payment');
+        } else {
+            setMinutes('');
+            if (choices.length && !choices.includes(compensation)) setCompensation(choices.length === 1 ? choices[0] : '');
+        }
+    }, [info]); // eslint-disable-line react-hooks/exhaustive-deps
 
     if (!open) return null;
     const close = () => onOpenChange(false);
-    const canSubmit = info?.eligible && info.credit > 0 && compensation && files.length > 0 && (!needsEnd || endTime);
+    const rules = info?.rules ?? {};
+    const requestedMinutes = Number(minutes);
+    const validHourlyMinutes = Number.isInteger(requestedMinutes)
+        && requestedMinutes >= Number(rules.min_block_minutes)
+        && requestedMinutes <= Number(info?.eligible_minutes)
+        && requestedMinutes % Number(rules.rounding_minutes) === 0;
+    const documentRequired = !isHourlyClaim || rules.document_required !== false;
+    const canSubmit = !check.isFetching && (isHourlyClaim
+        ? info?.eligible && validHourlyMinutes && (!documentRequired || files.length > 0)
+        : info?.eligible && info.credit > 0 && compensation && files.length > 0);
 
     const save = async (e) => {
         e.preventDefault();
         setSaving(true); setErrors({});
         try {
             await requestJson('post', '/attendance/overtime', {
-                data: { date, compensation, declared_end_time: needsEnd ? endTime : undefined, reason: reason.trim() || undefined, attachment_tokens: files.map((f) => f.token) },
+                data: {
+                    date,
+                    compensation: isHourlyClaim ? 'payment' : compensation,
+                    ...(isHourlyClaim ? { minutes: requestedMinutes } : {}),
+                    reason: reason.trim() || undefined,
+                    attachment_tokens: files.map((f) => f.token),
+                },
             });
             showToast.success('Overtime claim submitted.');
             onSaved?.();
@@ -66,7 +94,7 @@ export default function OvertimeRequestForm({ open, onOpenChange, onSaved, initi
     };
 
     return (
-        <Dialog title="Claim rest-day or holiday work" onClose={close} className="cy-modal">
+        <Dialog title="Claim overtime" onClose={close} className="cy-modal">
             <form onSubmit={save}>
                 <div className="cy-modal__section">
                     <FormField label="Date worked" htmlFor="ot-date" required error={errors.date}>
@@ -74,19 +102,30 @@ export default function OvertimeRequestForm({ open, onOpenChange, onSaved, initi
                     </FormField>
                     {check.isFetching && <p className="cy-row__sub">Checking the day…</p>}
                     {info && !check.isFetching && (
-                        info.eligible || info.code === 'declare_end'
-                            ? <Alert tone="info" title={`${DAY_LABEL[info.day_type] ?? 'Day'}${info.holiday_on_rest_day ? ' (holiday on your rest day)' : ''}`}>
-                                {info.credit > 0 ? `You worked ${Math.floor(info.worked_minutes / 60)}h ${info.worked_minutes % 60}m: ${fmtDays(info.credit)} can be claimed.` : info.message}
+                        isHourlyClaim
+                            ? <Alert tone={Number(info.eligible_minutes) > 0 ? 'info' : 'warning'}>
+                                {Number(info.eligible_minutes) > 0
+                                    ? `Up to ${fmtMinutes(info.eligible_minutes)} of hourly overtime can be claimed.`
+                                    : info.message}
                             </Alert>
-                            : <Alert tone="warning">{info.message}</Alert>
+                            : info.eligible
+                                ? <Alert tone="info" title={`${DAY_LABEL[info.day_type] ?? 'Day'}${info.holiday_on_rest_day ? ' (holiday on your rest day)' : ''}`}>
+                                    {info.credit > 0 ? `You worked ${Math.floor(info.worked_minutes / 60)}h ${info.worked_minutes % 60}m: ${fmtDays(info.credit)} can be claimed.` : info.message}
+                                </Alert>
+                                : <Alert tone="warning">{info.message}</Alert>
                     )}
-                    {needsEnd && (
-                        <>
-                            <Alert tone="warning" title="No punch-out on this day">There is no punch-out. Enter the time you finished work: the claim is flagged for your approver as an end time declared by you.</Alert>
-                            <FormField label="Time you finished work" htmlFor="ot-end" required error={errors.declared_end_time}>
-                                <Input id="ot-end" type="time" value={endTime} onChange={(e) => setEndTime(e.target.value)} />
-                            </FormField>
-                        </>
+                    {isHourlyClaim && Number(info?.eligible_minutes) > 0 && (
+                        <FormField label="Overtime minutes to claim" htmlFor="ot-minutes" required error={errors.minutes}>
+                            <Input
+                                id="ot-minutes"
+                                type="number"
+                                min={rules.min_block_minutes}
+                                max={info.eligible_minutes}
+                                step={rules.rounding_minutes}
+                                value={minutes}
+                                onChange={(e) => setMinutes(e.target.value)}
+                            />
+                        </FormField>
                     )}
                     {choices.length > 0 && (
                         <FormField label="Compensation" error={errors.compensation}>
@@ -98,7 +137,7 @@ export default function OvertimeRequestForm({ open, onOpenChange, onSaved, initi
                     <FormField label="Note (optional)" htmlFor="ot-reason">
                         <Textarea id="ot-reason" value={reason} onChange={(e) => setReason(e.target.value)} rows={2} maxLength={500} />
                     </FormField>
-                    <AttachmentField value={files} onChange={setFiles} required label="Application image or document" error={errors.attachments?.[0] ?? errors.attachments} />
+                    <AttachmentField value={files} onChange={setFiles} required={documentRequired} label="Application image or document" error={errors.attachments?.[0] ?? errors.attachments} />
                 </div>
                 <div className="cy-modal__foot">
                     <Button color="default" variant="outline" size="sm" onClick={close} disabled={saving}>Cancel</Button>

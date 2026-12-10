@@ -57,6 +57,18 @@ class OmMobileApiController extends Controller
                 ->get()
             : collect();
 
+        $counts = [
+            'active_incidents' => $canViewIncidents
+                ? OmIncident::whereIn('status', ['detected', 'dispatched', 'on_scene'])->count()
+                : 0,
+            'assigned_work_orders' => $canViewMaintenance
+                ? OmWorkOrder::whereIn('status', ['assigned', 'in_progress'])->count()
+                : 0,
+            'open_defects' => $canViewMaintenance
+                ? OmDefect::whereIn('status', ['reported', 'investigating', 'work_order_created', 'in_repair'])->count()
+                : 0,
+        ];
+
         $activePatrolShift = $canViewIncidents
             ? OmPatrolShift::where('status', 'in_progress')->latest()->first()
             : null;
@@ -72,6 +84,7 @@ class OmMobileApiController extends Controller
                 'incidents' => $activeIncidents,
                 'work_orders' => $assignedWorkOrders,
                 'defects' => $openDefects,
+                'counts' => $counts,
             ],
         ]);
     }
@@ -259,4 +272,3 @@ class OmMobileApiController extends Controller
         ]);
     }
 }
-

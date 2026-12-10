@@ -401,3 +401,93 @@ describe('useQueryFilters — client mode', () => {
         expect(visits[0].url).toBe('/users?page=2');
     });
 });
+
+/** Mount several hooks in one tree, like a page whose every tab stays mounted, each with its own prefixed filters. */
+function mountPage(optionsList) {
+    const handles = optionsList.map(() => ({ current: null }));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    function Hook({ index }) {
+        handles[index].current = useQueryFilters(optionsList[index]);
+        return null;
+    }
+    function Page() {
+        return optionsList.map((_, i) => <Hook key={i} index={i} />);
+    }
+    act(() => root.render(<Page />));
+    return { handles, rerender: () => act(() => root.render(<Page />)) };
+}
+
+describe('useQueryFilters — several mounted hooks on one page (Attendance tabs, production 2026-10-17)', () => {
+    const PAGE = { defaults: { tab: 'timesheet', date: '', month: '' }, mode: 'client', debounceKeys: [] };
+    const APPROVALS = { defaults: { a_status: 'pending', a_sub: 'regularizations', a_reg: 1, a_ot: 1 }, mode: 'client', pageKey: 'a_page', debounceKeys: [] };
+    const TIMESHEET = { defaults: { t_dept: '', t_page: 1 }, mode: 'client', pageKey: 't_page', debounceKeys: [] };
+
+    it('switching the approvals sub-tab shows at once and sticks when the visit lands', () => {
+        currentUrl = '/attendance?tab=approvals';
+        const page = mountPage([PAGE, APPROVALS, TIMESHEET]);
+        const [tabHook, approvals] = page.handles;
+
+        act(() => approvals.current.set('a_sub', 'overtime'));
+        expect(approvals.current.values.a_sub).toBe('overtime'); // before Inertia's visit lands
+        expect(visits.at(-1).url).toBe('/attendance?a_sub=overtime&tab=approvals');
+
+        currentUrl = visits.at(-1).url;
+        page.rerender();
+        expect(approvals.current.values.a_sub).toBe('overtime');
+        expect(tabHook.current.values.tab).toBe('approvals');
+    });
+
+    it('a sibling hook committing before the first visit lands keeps the first change', () => {
+        currentUrl = '/attendance?tab=approvals';
+        const page = mountPage([PAGE, APPROVALS, TIMESHEET]);
+        const [, approvals, timesheet] = page.handles;
+
+        act(() => approvals.current.set('a_sub', 'overtime'));
+        act(() => timesheet.current.set('t_dept', '5')); // the URL is still /attendance?tab=approvals
+
+        expect(visits.at(-1).url).toBe('/attendance?a_sub=overtime&t_dept=5&tab=approvals');
+        currentUrl = visits.at(-1).url;
+        page.rerender();
+        expect(approvals.current.values.a_sub).toBe('overtime');
+        expect(timesheet.current.values.t_dept).toBe('5');
+    });
+
+    it('every sub-tab can be reached in turn', () => {
+        currentUrl = '/attendance?tab=approvals';
+        const page = mountPage([PAGE, APPROVALS, TIMESHEET]);
+        const approvals = page.handles[1];
+        for (const sub of ['overtime', 'replacement', 'swaps', 'exceptions', 'regularizations']) {
+            act(() => approvals.current.set('a_sub', sub));
+            expect(approvals.current.values.a_sub).toBe(sub);
+            currentUrl = visits.at(-1).url;
+            page.rerender();
+            expect(approvals.current.values.a_sub).toBe(sub);
+        }
+        expect(currentUrl).toBe('/attendance?tab=approvals');
+    });
+
+    it('Back to the earlier URL shows that URL, never the earlier optimistic value', () => {
+        currentUrl = '/attendance?tab=approvals';
+        const page = mountPage([PAGE, APPROVALS]);
+        const approvals = page.handles[1];
+        act(() => approvals.current.set('a_sub', 'overtime'));
+        currentUrl = '/attendance?a_sub=overtime&tab=approvals';
+        page.rerender();
+        currentUrl = '/attendance?tab=approvals'; // Back
+        page.rerender();
+        expect(approvals.current.values.a_sub).toBe('regularizations');
+    });
+
+    it('a change that was superseded by another navigation is not resurrected by a later commit', () => {
+        currentUrl = '/attendance?tab=approvals';
+        const page = mountPage([PAGE, APPROVALS, TIMESHEET]);
+        const [, approvals, timesheet] = page.handles;
+        act(() => approvals.current.set('a_sub', 'overtime'));
+        currentUrl = '/attendance?tab=timesheet'; // another visit landed instead
+        page.rerender();
+        act(() => timesheet.current.set('t_dept', '7'));
+        expect(visits.at(-1).url).toBe('/attendance?t_dept=7&tab=timesheet');
+    });
+});

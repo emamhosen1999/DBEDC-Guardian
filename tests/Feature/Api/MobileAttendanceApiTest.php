@@ -3,8 +3,10 @@
 namespace Tests\Feature\Api;
 
 use App\Models\HRM\Attendance;
+use App\Models\HRM\AttendanceLocationPoint;
 use App\Models\HRM\AttendanceType;
 use App\Models\User;
+use App\Models\WorkLocation;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +21,18 @@ class MobileAttendanceApiTest extends TestCase
     use GrantsAttendancePermissions;
     use RefreshDatabase;
 
+    private function samplePhoto(): string
+    {
+        $image = imagecreatetruecolor(16, 16);
+        imagefill($image, 0, 0, imagecolorallocate($image, 90, 120, 160));
+        ob_start();
+        imagepng($image);
+        $png = (string) ob_get_clean();
+        imagedestroy($image);
+
+        return 'data:image/png;base64,'.base64_encode($png);
+    }
+
     public function test_guest_cannot_access_mobile_attendance_endpoints(): void
     {
         $this->getJson('/api/v1/attendance/today')->assertUnauthorized();
@@ -32,6 +46,7 @@ class MobileAttendanceApiTest extends TestCase
         $this->getJson('/api/v1/attendance/monthly-summary')->assertUnauthorized();
         $this->getJson('/api/v1/attendance/history')->assertUnauthorized();
         $this->postJson('/api/v1/attendance/punch', [])->assertUnauthorized();
+        $this->postJson('/api/v1/attendance/location-points', [])->assertUnauthorized();
     }
 
     public function test_non_manager_cannot_access_mobile_daily_timesheet_endpoints(): void
@@ -82,7 +97,7 @@ class MobileAttendanceApiTest extends TestCase
         $user = User::factory()->create([
         ]);
 
-        Attendance::query()->create([
+        $attendance = Attendance::query()->create([
             'user_id' => $user->id,
             'date' => now()->toDateString(),
             'punchin' => '09:00:00',
@@ -97,7 +112,114 @@ class MobileAttendanceApiTest extends TestCase
             ->assertJsonPath('success', true)
             ->assertJsonPath('data.total_production_time', '03:00:00')
             ->assertJsonCount(1, 'data.punches')
+            ->assertJsonPath('data.punches.0.attendance_id', $attendance->id)
             ->assertJsonPath('data.isUserOnLeave', false);
+    }
+
+    public function test_today_includes_location_tracking_settings_for_effective_location_methods(): void
+    {
+        $attendanceType = AttendanceType::factory()->create([
+            'slug' => 'geo_polygon_77',
+            'is_active' => true,
+            'config' => ['allow_without_location' => false],
+        ]);
+        $location = WorkLocation::query()->create(['name' => 'Tracking Site']);
+        $location->attendanceTypes()->sync([
+            $attendanceType->id => ['tracking_interval_minutes' => 12],
+        ]);
+        $user = User::factory()->create([
+            'attendance_type_id' => null,
+            'work_location_id' => $location->id,
+        ]);
+
+        Sanctum::actingAs($user);
+
+        $this->getJson('/api/v1/attendance/today')
+            ->assertOk()
+            ->assertJsonPath('data.location_tracking_enabled', true)
+            ->assertJsonPath('data.location_tracking_interval_minutes', 12);
+    }
+
+    public function test_mobile_user_can_upload_location_points_only_to_their_attendance_period(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-06-19 10:00:00'));
+
+        try {
+            $user = $this->grantPunch(User::factory()->create());
+            $otherUser = User::factory()->create();
+            $attendance = Attendance::query()->create([
+                'user_id' => $user->id,
+                'date' => '2026-06-19',
+                'punchin' => '2026-06-19 08:00:00',
+            ]);
+            $otherAttendance = Attendance::query()->create([
+                'user_id' => $otherUser->id,
+                'date' => '2026-06-19',
+                'punchin' => '2026-06-19 08:00:00',
+            ]);
+
+            Sanctum::actingAs($user);
+
+            $this->postJson('/api/v1/attendance/location-points', [
+                'attendance_id' => $attendance->id,
+                'points' => [[
+                    'lat' => 23.8103,
+                    'lng' => 90.4125,
+                    'timestamp' => '2026-06-19T09:30:00+06:00',
+                    'accuracy' => 12.5,
+                ]],
+            ])
+                ->assertOk()
+                ->assertJsonPath('accepted_count', 1)
+                ->assertJsonPath('tracking_active', true);
+
+            $this->assertDatabaseHas('attendance_location_points', [
+                'attendance_id' => $attendance->id,
+                'latitude' => '23.8103000',
+                'longitude' => '90.4125000',
+            ]);
+            $storedPoint = AttendanceLocationPoint::query()
+                ->where('attendance_id', $attendance->id)
+                ->firstOrFail();
+            $this->assertSame(
+                Carbon::parse('2026-06-19T09:30:00+06:00')->setTimezone(config('app.timezone'))->format('Y-m-d H:i:s'),
+                $storedPoint->captured_at->format('Y-m-d H:i:s'),
+            );
+
+            $this->postJson('/api/v1/attendance/location-points', [
+                'attendance_id' => $otherAttendance->id,
+                'points' => [[
+                    'lat' => 23.8103,
+                    'lng' => 90.4125,
+                    'timestamp' => '2026-06-19T09:30:00+06:00',
+                ]],
+            ])->assertNotFound();
+
+            $closedAttendance = Attendance::query()->create([
+                'user_id' => $user->id,
+                'date' => '2026-06-19',
+                'punchin' => '2026-06-19 07:00:00',
+                'punchout' => '2026-06-19 09:00:00',
+            ]);
+
+            $this->postJson('/api/v1/attendance/location-points', [
+                'attendance_id' => $closedAttendance->id,
+                'points' => [[
+                    'lat' => 23.8103,
+                    'lng' => 90.4125,
+                    'timestamp' => '2026-06-19T09:30:00+06:00',
+                ]],
+            ])
+                ->assertOk()
+                ->assertJsonPath('accepted_count', 0)
+                ->assertJsonPath('tracking_active', false);
+
+            $this->assertDatabaseMissing('attendance_location_points', [
+                'attendance_id' => $closedAttendance->id,
+            ]);
+        } finally {
+            Carbon::setTestNow();
+        }
     }
 
     public function test_authenticated_user_today_summary_reflects_leave_status(): void
@@ -140,7 +262,9 @@ class MobileAttendanceApiTest extends TestCase
 
         Sanctum::actingAs($user);
 
-        $firstPunchResponse = $this->postJson('/api/v1/attendance/punch', []);
+        $firstPunchResponse = $this->postJson('/api/v1/attendance/punch', [
+            'photo' => $this->samplePhoto(),
+        ]);
 
         $firstPunchResponse->assertOk()
             ->assertJsonPath('success', true)
@@ -150,7 +274,9 @@ class MobileAttendanceApiTest extends TestCase
         // Advance past the 30-second dedupe window before punching out.
         Carbon::setTestNow(Carbon::parse('2026-06-19 09:01:00'));
 
-        $secondPunchResponse = $this->postJson('/api/v1/attendance/punch', []);
+        $secondPunchResponse = $this->postJson('/api/v1/attendance/punch', [
+            'photo' => $this->samplePhoto(),
+        ]);
 
         $secondPunchResponse->assertOk()
             ->assertJsonPath('success', true)
@@ -195,6 +321,7 @@ class MobileAttendanceApiTest extends TestCase
             $response = $this->postJson('/api/v1/attendance/punch', [
                 'source' => 'biometric',
                 'punch_time' => '2026-01-01 08:00:00',
+                'photo' => $this->samplePhoto(),
             ]);
 
             $response->assertOk()

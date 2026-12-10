@@ -107,11 +107,13 @@ class DayBasedOvertimeTest extends TestCase
 
     // ---- which days can be claimed -------------------------------------------------------------
 
-    public function test_a_normal_working_day_is_refused_however_late_the_punch_out(): void
+    public function test_a_normal_working_day_is_never_a_day_claim_it_is_claimed_by_the_hour(): void
     {
+        // Owner decision 2026-10-16: working-day overtime is an HOURLY claim (HourlyOvertimeTest), never a day credit.
         $this->punch('2026-10-16', '09:00', '23:30'); // Friday: this employee works Fridays
-        $msg = $this->refusal(fn () => $this->claim('2026-10-16', 'payment'));
-        $this->assertSame('Overtime applies only to work on your rest days and holidays.', $msg);
+        $this->assertSame('hourly', app(OvertimeEligibilityService::class)->evaluate((string) $this->employee->id, Carbon::parse('2026-10-16'))['claim_kind']);
+        $this->assertSame('Enter how much overtime you are claiming.', $this->refusal(fn () => $this->claim('2026-10-16', 'payment')));
+        $this->assertSame('Overtime on a working day is paid by the hour.', $this->refusal(fn () => $this->claim('2026-10-16', 'replacement')));
     }
 
     public function test_the_rest_day_follows_the_roster_not_friday_for_all(): void
@@ -202,49 +204,43 @@ class DayBasedOvertimeTest extends TestCase
 
     // ---- a missing punch-out -------------------------------------------------------------------
 
-    public function test_rest_day_without_punch_out_can_claim_replacement_on_a_declared_end_time_and_is_flagged(): void
+    public function test_a_missing_final_punch_out_blocks_day_claims_even_if_the_client_declares_an_end_time(): void
     {
         $this->punch('2026-10-07', '09:00', null);
         $check = app(OvertimeEligibilityService::class)->evaluate((string) $this->employee->id, Carbon::parse('2026-10-07'));
-        $this->assertTrue($check['eligible']);
+        $this->assertFalse($check['eligible']);
         $this->assertTrue($check['punch_out_missing']);
-        $this->assertSame('declare_end', $check['code']);
-
-        $this->refusal(fn () => $this->claim('2026-10-07', 'replacement')); // the end time must be declared
-        $ot = $this->claim('2026-10-07', 'replacement', ['declared_end_time' => '15:00']);
-        $this->assertTrue($ot->end_time_declared);
-        $this->assertSame(1.0, $ot->day_credit);
-        $this->assertSame(360, $ot->requested_minutes);
+        $this->assertSame('punch_out_missing', $check['code']);
+        $this->assertSame(__('overtime.refused.punch_out_required'), $check['message']);
+        $this->assertSame(__('overtime.refused.punch_out_required'), $this->refusal(fn () => $this->claim('2026-10-07', 'replacement', ['declared_end_time' => '15:00'])));
+        $this->assertSame(0, OvertimeRequest::count());
     }
 
-    public function test_a_declared_span_under_two_hours_is_refused(): void
+    public function test_a_missing_final_punch_out_blocks_payment_and_replacement_on_rest_days_and_holidays(): void
     {
-        $this->punch('2026-10-07', '09:00', null);
-        $this->assertStringContainsString('At least 2 hours', $this->refusal(fn () => $this->claim('2026-10-07', 'replacement', ['declared_end_time' => '10:30'])));
-    }
-
-    public function test_pay_without_punch_out_follows_the_config_switch_and_holidays_are_always_allowed(): void
-    {
-        $this->punch('2026-10-07', '09:00', null);
+        $this->punch('2026-10-07', '09:00', null); // rostered rest day
+        $this->punch('2026-10-14', '09:00', null); // holiday on a rest day
         $this->punch('2026-10-12', '09:00', null);
-        // Default: rest-day pay on a declared end time is allowed (owner: consistent rules, to be confirmed).
-        $this->assertSame('payment', $this->claim('2026-10-07', 'payment', ['declared_end_time' => '15:00'])->compensation);
+        foreach ([
+            ['2026-10-07', 'payment'],
+            ['2026-10-07', 'replacement'],
+            ['2026-10-14', 'payment'],
+            ['2026-10-14', 'replacement'],
+            ['2026-10-12', 'payment'],
+        ] as [$date, $compensation]) {
+            $this->assertSame(
+                __('overtime.refused.punch_out_required'),
+                $this->refusal(fn () => $this->claim($date, $compensation, ['declared_end_time' => '15:00']))
+            );
+        }
 
-        config(['overtime_claims.allow_ot_pay_without_punch_out' => false]);
-        Attendance::query()->delete();
-        $this->punch('2026-10-14', '09:00', null); // holiday on the rest day: rest-day rule
-        $this->refusal(fn () => $this->claim('2026-10-14', 'payment', ['declared_end_time' => '15:00']));
-        $this->assertSame('replacement', $this->claim('2026-10-14', 'replacement', ['declared_end_time' => '15:00'])->compensation);
-
-        $this->punch('2026-10-12', '09:00', null); // a normal holiday: overtime on a declared end time is always allowed
-        $ot = $this->claim('2026-10-12', 'payment', ['declared_end_time' => '15:00']);
-        $this->assertTrue($ot->end_time_declared);
+        $this->assertSame(0, OvertimeRequest::count());
     }
 
     public function test_the_approver_can_adjust_the_credit_with_a_recorded_reason(): void
     {
-        $this->punch('2026-10-07', '09:00', null);
-        $ot = $this->claim('2026-10-07', 'replacement', ['declared_end_time' => '15:00']);
+        $this->punch('2026-10-07', '09:00', '17:00');
+        $ot = $this->claim('2026-10-07', 'replacement');
         $svc = app(OvertimeService::class);
 
         $this->assertFalse($svc->approve($ot, $this->manager, null, false, null, 0.5, '')['success'], 'a reason is mandatory');
@@ -258,18 +254,20 @@ class DayBasedOvertimeTest extends TestCase
         $this->assertSame(0.5, app(CompOffService::class)->balance((string) $this->employee->id));
     }
 
-    public function test_the_helper_lists_only_rest_day_and_holiday_work_with_the_credit_worked_out(): void
+    public function test_the_helper_lists_only_work_with_a_verified_final_punch_out(): void
     {
-        $this->punch('2026-10-16', '09:00', '23:00'); // working-day extra hours: never listed
+        $this->punch('2026-10-16', '09:00', '23:00'); // working-day extra hours: listed as HOURLY overtime (capped at 120 min)
         $this->punch('2026-10-14', '09:00', '17:00'); // holiday on the rest day: listed, 1 day
-        $this->punch('2026-10-07', '09:00', null);    // rest day, no punch-out: listed to claim replacement
+        $this->punch('2026-10-07', '09:00', '17:00');
+        $this->punch('2026-10-07', '18:00', null);    // earlier session is closed; the final session is not
         $list = app(OvertimeEligibilityService::class)->unclaimed((string) $this->employee->id);
-        $this->assertEqualsCanonicalizing(['2026-10-07', '2026-10-14'], $list->pluck('date')->all());
+        $this->assertEqualsCanonicalizing(['2026-10-14', '2026-10-16'], $list->pluck('date')->all());
         $this->assertSame(1.0, $list->firstWhere('date', '2026-10-14')['credit']);
-        $this->assertSame('declare_end', $list->firstWhere('date', '2026-10-07')['code']);
+        $this->assertSame('hourly', $list->firstWhere('date', '2026-10-16')['claim_kind']);
+        $this->assertSame(120, $list->firstWhere('date', '2026-10-16')['eligible_minutes']);
 
         $this->claim('2026-10-14', 'payment');
-        $this->assertSame(['2026-10-07'], app(OvertimeEligibilityService::class)->unclaimed((string) $this->employee->id)->pluck('date')->all(), 'a claimed day leaves the list');
+        $this->assertEqualsCanonicalizing(['2026-10-16'], app(OvertimeEligibilityService::class)->unclaimed((string) $this->employee->id)->pluck('date')->all(), 'a claimed day leaves the list');
     }
 
     // ---- documents -----------------------------------------------------------------------------
@@ -414,7 +412,7 @@ class DayBasedOvertimeTest extends TestCase
         $this->assertCount(19, AttendancePerEmployeeSummaryExport::WIDTHS);
     }
 
-    public function test_legacy_minute_based_requests_stay_read_only_history(): void
+    public function test_legacy_minute_based_requests_are_hourly_claims_that_never_credit_replacement(): void
     {
         $legacy = OvertimeRequest::factory()->create(['user_id' => $this->employee->id, 'date' => '2026-06-18', 'requested_minutes' => 120]);
         $this->assertTrue($legacy->isLegacy());

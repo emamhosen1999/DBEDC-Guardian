@@ -6,9 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Attendance\StoreOvertimeClaimRequest;
 use App\Models\HRM\OvertimeRequest;
 use App\Services\Attachments\AttachmentAccess;
-use App\Services\Attendance\OvertimeEligibilityService;
 use App\Services\Attendance\AttendanceApprovalService;
+use App\Services\Attendance\OvertimeEligibilityService;
 use App\Services\Attendance\OvertimeService;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -24,17 +25,16 @@ class OvertimeController extends Controller
     /** What the employee sees for each claim: the document list, the "returned for re-upload" state, the legacy flag. */
     private function present(OvertimeRequest $ot, Request $request): array
     {
-        return $ot->toArray() + ['legacy' => $ot->isLegacy(), 'attachments' => $this->access->present($ot, $request->user(), false)];
+        return $ot->toArray() + $ot->presentationFields() + ['attachments' => $this->access->present($ot, $request->user(), false)];
     }
 
     /** Can this day be claimed, and for how much? (drives the claim form) */
     public function check(Request $request): JsonResponse
     {
-        $data = $request->validate(['date' => 'required|date', 'declared_end_time' => 'nullable|date_format:H:i']);
-        $date = \Carbon\Carbon::parse($data['date']);
-        $end = ! empty($data['declared_end_time']) ? \Carbon\Carbon::parse($date->toDateString().' '.$data['declared_end_time']) : null;
+        $data = $request->validate(['date' => 'required|date']);
+        $date = Carbon::parse($data['date']);
 
-        return response()->json(['success' => true, 'data' => $this->eligibility->evaluate((string) $request->user()->employee_id, $date, $end)]);
+        return response()->json(['success' => true, 'data' => $this->eligibility->evaluate((string) $request->user()->employee_id, $date)]);
     }
 
     /** "Overtime worked, not claimed": rest-day and holiday work with the credit already worked out. */
@@ -77,6 +77,7 @@ class OvertimeController extends Controller
         $res = $this->service->approve(
             $ot, $request->user(), $request->input('comments'), $request->boolean('grant_comp_off'),
             $request->input('compensation'), $request->filled('adjusted_credit') ? (float) $request->input('adjusted_credit') : null, $request->input('adjust_reason'),
+            $request->filled('adjusted_minutes') ? (int) $request->input('adjusted_minutes') : null,
         );
 
         return response()->json($res, $res['success'] ? 200 : 422);

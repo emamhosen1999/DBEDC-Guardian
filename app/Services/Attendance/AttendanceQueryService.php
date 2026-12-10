@@ -43,6 +43,7 @@ class AttendanceQueryService
             $totalProductionTime += $duration;
 
             return [
+                'attendance_id' => $attendance->id,
                 'date' => $attendance->date->format('Y-m-d'),
                 'punchin_time' => $attendance->punchin->format('H:i:s'),
                 'punchin_location' => $attendance->punchin_location_array,
@@ -370,11 +371,14 @@ class AttendanceQueryService
                 'user.attendanceType',
                 'user.workLocation.attendanceType',
                 'media',
+                'locationPoints',
             ],
         ]);
 
         return $attendances->filter(function ($attendance) {
-            return $attendance->punchin_location_array !== null || $attendance->punchout_location_array !== null;
+            return $attendance->punchin_location_array !== null
+                || $attendance->punchout_location_array !== null
+                || $attendance->locationPoints->isNotEmpty();
         })->groupBy('user_id')->map(function ($userPunches) {
             $user = $userPunches->first()?->user;
             $attendanceType = method_exists($user, 'resolvedAttendanceType') ? $user->resolvedAttendanceType() : ($user?->attendanceType ?? null);
@@ -386,6 +390,11 @@ class AttendanceQueryService
                     'attendance_id' => $attendance->id,
                     'punchin_location' => $attendance->punchin_location_array,
                     'punchout_location' => $attendance->punchout_location_array,
+                    'location_trace' => $attendance->locationPoints->map(fn ($point) => [
+                        'lat' => (float) $point->latitude,
+                        'lng' => (float) $point->longitude,
+                        'captured_at' => $point->captured_at?->toIso8601String(),
+                    ])->values()->all(),
                     'punchin_time' => $attendance->punchin ? $attendance->punchin->format('H:i:s') : null,
                     'punchout_time' => $attendance->punchout ? $attendance->punchout->format('H:i:s') : null,
                     'punchin_photo_url' => $attendance->punchin_photo_url,
@@ -397,6 +406,7 @@ class AttendanceQueryService
 
             $lastCycle = $cycles->last();
             $firstCycle = $cycles->first();
+            $lastTracePoint = collect($lastCycle['location_trace'] ?? [])->last();
 
             return [
                 'user_id' => (string) ($user?->id ?? ''),
@@ -417,7 +427,7 @@ class AttendanceQueryService
                 'requires_photo' => $requiresPhoto,
                 'status' => ! empty($lastCycle['punchout_time']) ? 'completed' : 'active',
                 'cycles' => $cycles->toArray(),
-                'location' => $lastCycle['punchin_location'] ?? $lastCycle['punchout_location'] ?? null,
+                'location' => $lastCycle['punchout_location'] ?? $lastTracePoint ?? $lastCycle['punchin_location'] ?? null,
                 'punchin_location' => $lastCycle['punchin_location'] ?? null,
                 'punchout_location' => $lastCycle['punchout_location'] ?? null,
                 'punchin_time' => $lastCycle['punchin_time'] ?? null,

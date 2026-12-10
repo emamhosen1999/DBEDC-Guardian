@@ -68,22 +68,35 @@ class LeaveConsumptionWiringTest extends TestCase
     }
 
     /** @test */
-    public function deleting_an_approved_leave_reverses_its_consumption(): void
+    public function approved_leave_must_be_cancelled_instead_of_deleted(): void
     {
         $this->allWorkingDays();
         $u = User::factory()->create();
         $t = LeaveSetting::create(['type' => 'Casual', 'days' => 10, 'requires_approval' => false, 'auto_approve' => true, 'accrual_rate' => 10]);
         $ledger = app(LeaveLedgerService::class);
-        $ledger->post($u->id, $t->id, 2026, 'opening', 10);
+        $from = now()->addDay();
+        $year = (int) $from->year;
+        $ledger->post($u->id, $t->id, $year, 'opening', 10);
 
         $leave = app(LeaveCrudService::class)->createLeave([
             'user_id' => $u->id, 'leaveType' => 'Casual',
-            'fromDate' => '2026-03-02', 'toDate' => '2026-03-02',
+            'fromDate' => $from->toDateString(), 'toDate' => $from->toDateString(),
             'daysCount' => 1, 'leaveReason' => 'temp',
         ]);
-        $this->assertSame(9.0, $ledger->balance($u->id, $t->id, 2026));
+        $this->assertSame(9.0, $ledger->balance($u->id, $t->id, $year));
 
-        app(LeaveCrudService::class)->deleteLeave($leave->id);
-        $this->assertSame(10.0, $ledger->balance($u->id, $t->id, 2026));
+        try {
+            app(LeaveCrudService::class)->deleteLeave($leave->id);
+            $this->fail('Approved leave must not be deleted.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame(422, $exception->getCode());
+        }
+
+        $this->assertDatabaseHas('leaves', ['id' => $leave->id, 'status' => 'approved']);
+        $this->assertSame(9.0, $ledger->balance($u->id, $t->id, $year));
+
+        app(LeaveCrudService::class)->cancelLeave($leave->id, $u);
+        $this->assertSame(10.0, $ledger->balance($u->id, $t->id, $year));
+        $this->assertDatabaseHas('leaves', ['id' => $leave->id, 'status' => 'cancelled']);
     }
 }

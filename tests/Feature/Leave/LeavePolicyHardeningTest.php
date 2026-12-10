@@ -9,6 +9,7 @@ use App\Models\HRM\LeaveLedger;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Leave\LeaveApprovalService;
+use App\Services\Leave\LeaveBalanceSummaryService;
 use App\Services\Leave\LeaveCrudService;
 use App\Services\Leave\LeaveEncashmentService;
 use App\Services\Leave\LeaveLedgerService;
@@ -148,6 +149,36 @@ class LeavePolicyHardeningTest extends TestCase
         $this->assertSame('approved', $leave->status);
         $this->assertTrue(app(LeaveLedgerService::class)->isTracked($u->id, $t->id, (int) $from->year));
         $this->assertSame(1.0, app(LeaveLedgerService::class)->balance($u->id, $t->id, (int) $from->year));
+    }
+
+    /** @test */
+    public function a_partial_monthly_ledger_is_seeded_before_enforcing_balance(): void
+    {
+        $user = User::factory()->create(['date_of_joining' => '2020-01-01']);
+        $leaveType = $this->makeType([
+            'type' => 'Earned',
+            'days' => 12,
+            'accrual_method' => 'monthly',
+            'accrual_rate' => 12,
+        ]);
+        $ledger = app(LeaveLedgerService::class);
+        $ledger->post($user->id, $leaveType->id, (int) now()->year, 'consumption', -3, 'leave', 999999);
+        $from = now()->startOfWeek();
+
+        $leave = app(LeaveCrudService::class)->createLeave([
+            'user_id' => $user->id,
+            'leaveType' => $leaveType->type,
+            'fromDate' => $from->toDateString(),
+            'toDate' => $from->toDateString(),
+            'leaveReason' => 'Request within accrued balance',
+        ]);
+
+        $expectedRemaining = (float) now()->month - 4;
+        $this->assertSame('approved', $leave->status);
+        $this->assertEquals($expectedRemaining, $ledger->balance($user->id, $leaveType->id, (int) now()->year));
+        $summary = app(LeaveBalanceSummaryService::class)
+            ->summarize(collect([$user]), collect([$leaveType]), (int) now()->year);
+        $this->assertEquals($expectedRemaining, $summary[(string) $user->id]['by_type'][$leaveType->id]['balance']);
     }
 
     // ── Eligibility gates ────────────────────────────────────────────────

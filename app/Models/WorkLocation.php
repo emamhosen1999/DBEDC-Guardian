@@ -3,10 +3,12 @@
 namespace App\Models;
 
 use App\Models\HRM\AttendanceType;
+use App\Models\HRM\BiometricDevice;
 use App\Models\HRM\EmployeeAttendanceType;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -67,18 +69,19 @@ class WorkLocation extends Model
      * Multi-method: the SET of allowed attendance methods at this location.
      * Employees here inherit this set unless they have a personal override set.
      */
-    public function attendanceTypes(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
+    public function attendanceTypes(): BelongsToMany
     {
-        return $this->belongsToMany(AttendanceType::class, 'work_location_attendance_type');
+        return $this->belongsToMany(AttendanceType::class, 'work_location_attendance_type')
+            ->withPivot('tracking_interval_minutes');
     }
 
     /**
      * Zone model: the SUBSET of biometric devices valid at this location.
      * Empty = all of the biometric type's devices are valid (pool fallback).
      */
-    public function biometricDevices(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
+    public function biometricDevices(): BelongsToMany
     {
-        return $this->belongsToMany(\App\Models\HRM\BiometricDevice::class, 'work_location_biometric_device');
+        return $this->belongsToMany(BiometricDevice::class, 'work_location_biometric_device');
     }
 
     /**

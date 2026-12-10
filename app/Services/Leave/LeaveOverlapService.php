@@ -2,9 +2,9 @@
 
 namespace App\Services\Leave;
 
-use App\Models\HRM\Holiday;
 use App\Models\HRM\Leave;
 use App\Models\User;
+use App\Services\Attendance\HolidayService;
 use Carbon\Carbon;
 
 class LeaveOverlapService
@@ -18,14 +18,9 @@ class LeaveOverlapService
             ->join('leave_settings', 'leaves.leave_type', '=', 'leave_settings.id')
             ->select('leaves.*', 'leave_settings.type as leave_type')
             ->where('leaves.user_id', $userId)
-            ->where(function ($q) use ($fromDate, $toDate) {
-                $q->whereBetween('from_date', [$fromDate, $toDate])
-                    ->orWhereBetween('to_date', [$fromDate, $toDate])
-                    ->orWhere(function ($q) use ($fromDate, $toDate) {
-                        $q->where('from_date', '<=', $fromDate)
-                            ->where('to_date', '>=', $toDate);
-                    });
-            });
+            ->whereRaw('LOWER(leaves.status) IN (?, ?, ?)', ['new', 'pending', 'approved'])
+            ->whereDate('leaves.from_date', '<=', $toDate->toDateString())
+            ->whereDate('leaves.to_date', '>=', $fromDate->toDateString());
 
         if ($excludeLeaveId) {
             $query->where('leaves.id', '!=', $excludeLeaveId);
@@ -50,34 +45,18 @@ class LeaveOverlapService
 
     public function checkOverLappingHoliday(Carbon $fromDate, Carbon $toDate, ?int $excludeHolidayId = null): array
     {
-        $query = Holiday::where(function ($q) use ($fromDate, $toDate) {
-            $q->whereBetween('from_date', [$fromDate, $toDate])
-                ->orWhereBetween('to_date', [$fromDate, $toDate])
-                ->orWhere(function ($q) use ($fromDate, $toDate) {
-                    $q->where('from_date', '<=', $fromDate)
-                        ->where('to_date', '>=', $toDate);
-                });
-        });
+        return app(HolidayService::class)
+            ->forRange($fromDate, $toDate)
+            ->reject(fn ($holiday): bool => $excludeHolidayId !== null && (int) $holiday->id === $excludeHolidayId)
+            ->map(function ($holiday): string {
+                $holidayFrom = Carbon::parse($holiday->from_date);
+                $holidayTo = Carbon::parse($holiday->to_date);
 
-        if ($excludeHolidayId) {
-            $query->where('id', '!=', $excludeHolidayId);
-        }
-
-        $overlapping = $query->get();
-
-        if ($overlapping->isEmpty()) {
-            return [];
-        }
-
-        return $overlapping->map(function ($holiday) {
-            // Convert string dates to Carbon instances if they're not already
-            $fromDate = $holiday->from_date instanceof Carbon ? $holiday->from_date : new Carbon($holiday->from_date);
-            $toDate = $holiday->to_date instanceof Carbon ? $holiday->to_date : new Carbon($holiday->to_date);
-
-            return $fromDate->equalTo($toDate)
-                ? "\"{$holiday->title}\" holiday on this date: ".$fromDate->format('Y-m-d')
-                : "\"{$holiday->title}\" holiday on this dates: ".$fromDate->format('Y-m-d').' to '.$toDate->format('Y-m-d');
-        })->toArray();
+                return $holidayFrom->equalTo($holidayTo)
+                    ? "\"{$holiday->title}\" holiday on this date: ".$holidayFrom->format('Y-m-d')
+                    : "\"{$holiday->title}\" holiday on these dates: ".$holidayFrom->format('Y-m-d').' to '.$holidayTo->format('Y-m-d');
+            })
+            ->all();
     }
 
     /**
@@ -119,15 +98,13 @@ class LeaveOverlapService
     }
 
     /**
-     * Check if there are any overlapping leaves and return error message
+     * Return conflicts with active leave requests; public holidays are excluded
+     * from charged days by LeaveDayCalculator, not treated as conflicts.
      */
     public function getOverlapErrorMessage(string $userId, Carbon $fromDate, Carbon $toDate, ?int $excludeLeaveId = null): ?string
     {
         $overlapsLeave = $this->checkOverlappingLeaves($userId, $fromDate, $toDate, $excludeLeaveId);
-        $overlapsHoliday = $this->checkOverLappingHoliday($fromDate, $toDate, $excludeLeaveId);
 
-        $overlaps = array_merge($overlapsLeave, $overlapsHoliday);
-
-        return empty($overlaps) ? null : implode(', ', $overlaps);
+        return empty($overlapsLeave) ? null : implode(', ', $overlapsLeave);
     }
 }

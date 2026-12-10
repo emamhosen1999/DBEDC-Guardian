@@ -82,8 +82,22 @@ class LeaveLedgerService
     public function available(string $userId, int $leaveTypeId, ?CarbonInterface $asOf = null): float
     {
         $year = ($asOf ?? Carbon::now())->year;
+        $balance = $this->balance($userId, $leaveTypeId, $year);
+        $ledgerUsed = max(0.0, -(float) LeaveLedger::query()
+            ->where('user_id', $userId)
+            ->where('leave_type', $leaveTypeId)
+            ->where('period_year', $year)
+            ->whereIn('txn_type', ['consumption', 'consumption_reversal'])
+            ->sum('amount'));
+        $approvedLeaveDays = (float) DB::table('leaves')
+            ->where('user_id', $userId)
+            ->where('leave_type', $leaveTypeId)
+            ->whereYear('from_date', $year)
+            ->whereRaw('LOWER(status) = ?', ['approved'])
+            ->sum('no_of_days');
+        $unpostedApprovedDays = max(0.0, $approvedLeaveDays - $ledgerUsed);
 
-        return $this->balance($userId, $leaveTypeId, $year);
+        return round($balance - $unpostedApprovedDays, 2);
     }
 
     /**

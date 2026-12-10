@@ -4,8 +4,8 @@ namespace App\Services\Leave;
 
 use App\Models\HRM\Holiday;
 use App\Models\HRM\Leave;
-use App\Models\HRM\LeaveLedger;
 use App\Models\HRM\LeaveSetting;
+use App\Models\User;
 use App\Services\Access\DepartmentScope;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -321,69 +321,47 @@ class LeaveQueryService
         $calculateForAllUsers = is_null($specificUserId) && ($user->can('manage leaves') || $user->can('leaves.view') || $user->hasRole(['admin', 'hr']));
 
         if ($calculateForAllUsers) {
-            // Calculate for every user the actor is allowed to see (admin view)
-            $allLeaves = app(DepartmentScope::class)->applyToEmployeeOwned(
-                Leave::with('leaveSetting')
-                    ->join('leave_settings', 'leaves.leave_type', '=', 'leave_settings.id')
-                    ->whereYear('leaves.from_date', $currentYear),
-                $user,
-                'leaves.user_id',
-            )->get();
-        } else {
-            // Calculate for specific user only
-            $allLeaves = Leave::with('leaveSetting')
-                ->join('leave_settings', 'leaves.leave_type', '=', 'leave_settings.id')
-                ->where('leaves.user_id', $targetUserId)
+            $leaveUserQuery = Leave::query()
                 ->whereYear('leaves.from_date', $currentYear)
+                ->select('leaves.user_id')
+                ->distinct();
+            app(DepartmentScope::class)->applyToEmployeeOwned($leaveUserQuery, $user, 'leaves.user_id');
+            $users = User::query()
+                ->whereIn('employee_id', $leaveUserQuery->pluck('leaves.user_id'))
                 ->get();
+        } else {
+            $targetUser = User::query()->find($targetUserId);
+            $users = $targetUser ? collect([$targetUser]) : collect();
         }
 
         $leaveTypes = LeaveSetting::all();
+        $balanceSummaries = app(LeaveBalanceSummaryService::class)
+            ->summarize($users, $leaveTypes, $currentYear);
+        $leaveCountsWithRemainingByUser = [];
 
-        // Leave counts aggregation
-        $leaveCountsByUser = [];
-        foreach ($allLeaves as $leave) {
-            // Skip leaves without valid leave settings
-            if (! $leave->leaveSetting) {
+        foreach ($users as $targetUser) {
+            $summary = $balanceSummaries[(string) $targetUser->getKey()] ?? null;
+            if ($summary === null) {
                 continue;
             }
 
-            $type = $leave->leaveSetting->type ?? 'Unknown';
-            $userId = $leave->user_id;
-            $leaveCountsByUser[$userId][$type] = ($leaveCountsByUser[$userId][$type] ?? 0) + $leave->no_of_days;
-        }
-
-        $leaveCountsWithRemainingByUser = [];
-
-        if ($calculateForAllUsers) {
-            // For admin view, calculate for all users with leaves
-            $allUserIds = array_unique(array_keys($leaveCountsByUser));
-            foreach ($allUserIds as $userId) {
-                $counts = $leaveCountsByUser[$userId] ?? [];
-                $leaveCountsWithRemainingByUser[$userId] = $leaveTypes->map(function ($type) use ($counts) {
-                    $used = $counts[$type->type] ?? 0;
+            $leaveCountsWithRemainingByUser[(string) $targetUser->getKey()] = $leaveTypes
+                ->map(function (LeaveSetting $leaveType) use ($summary): array {
+                    $balance = $summary['by_type'][$leaveType->id] ?? [
+                        'allocated' => $leaveType->days,
+                        'used' => 0,
+                        'pending' => 0,
+                        'balance' => $leaveType->days,
+                    ];
 
                     return [
-                        'leave_type' => $type->type,
-                        'total_days' => $type->days,
-                        'days_used' => $used,
-                        'remaining_days' => max(0, $type->days - $used),
+                        'leave_type' => $leaveType->type,
+                        'total_days' => $balance['allocated'],
+                        'days_used' => $balance['used'],
+                        'pending_days' => $balance['pending'],
+                        'remaining_days' => $balance['balance'],
                     ];
                 })->toArray();
-            }
-        } else {
-            // For specific user, always include their data even if no leaves exist
-            $counts = $leaveCountsByUser[$targetUserId] ?? [];
-            $leaveCountsWithRemainingByUser[$targetUserId] = $leaveTypes->map(function ($type) use ($counts) {
-                $used = $counts[$type->type] ?? 0;
-
-                return [
-                    'leave_type' => $type->type,
-                    'total_days' => $type->days,
-                    'days_used' => $used,
-                    'remaining_days' => max(0, $type->days - $used),
-                ];
-            })->toArray();
         }
 
         return $leaveCountsWithRemainingByUser;
@@ -489,92 +467,45 @@ class LeaveQueryService
             $requestedUserId = (string) ($user->employee_id ?? $user->getKey());
         }
 
-        $rows = LeaveLedger::query()
-            ->where('user_id', $requestedUserId)
-            ->where('period_year', $year)
-            ->get();
-
         $balances = [
             'casual' => ['used' => 0, 'total' => 0],
             'sick' => ['used' => 0, 'total' => 0],
             'earned' => ['used' => 0, 'total' => 0],
         ];
 
-        if (! $rows->isEmpty()) {
-            $byType = $rows->groupBy('leave_type');
-            $types = LeaveSetting::whereIn('id', $byType->keys())->get()->keyBy('id');
+        $targetUser = User::query()->find($requestedUserId);
+        if (! $targetUser) {
+            return $balances;
+        }
 
-            foreach ($byType as $typeId => $txns) {
-                $typeSetting = $types[$typeId] ?? null;
-                if (! $typeSetting) {
-                    continue;
-                }
+        $leaveTypes = LeaveSetting::query()->where('type', '!=', 'Weekend')->get();
+        $summary = app(LeaveBalanceSummaryService::class)
+            ->summarize(collect([$targetUser]), $leaveTypes, $year)[(string) $targetUser->getKey()] ?? null;
 
-                $typeName = strtolower($typeSetting->type);
+        if ($summary === null) {
+            return $balances;
+        }
 
-                $sum = fn (array $kinds) => (float) $txns->whereIn('txn_type', $kinds)->sum('amount');
-                $entitled = $sum(['opening']);
-                $accrued = $sum(['accrual']);
-                $carried = $sum(['carry_forward']);
-                $taken = -$sum(['consumption', 'consumption_reversal']); // positive = days used
+        foreach ($leaveTypes as $leaveType) {
+            $typeName = strtolower($leaveType->type);
+            $key = match (true) {
+                str_contains($typeName, 'casual'), str_contains($typeName, 'personal') => 'casual',
+                str_contains($typeName, 'sick'), str_contains($typeName, 'medical') => 'sick',
+                str_contains($typeName, 'earned'), str_contains($typeName, 'annual'), str_contains($typeName, 'vacation') => 'earned',
+                default => null,
+            };
 
-                $total = $entitled + $accrued + $carried;
-                $used = $taken;
-
-                $key = null;
-                if (str_contains($typeName, 'casual') || str_contains($typeName, 'personal')) {
-                    $key = 'casual';
-                } elseif (str_contains($typeName, 'sick') || str_contains($typeName, 'medical')) {
-                    $key = 'sick';
-                } elseif (str_contains($typeName, 'earned') || str_contains($typeName, 'annual') || str_contains($typeName, 'vacation')) {
-                    $key = 'earned';
-                }
-
-                if ($key) {
-                    $balances[$key] = [
-                        'used' => round($used, 1),
-                        'total' => round($total, 1),
-                    ];
-                }
+            if ($key === null) {
+                continue;
             }
-        } else {
-            // Fallback: Calculate from leaves table and LeaveSetting defaults
-            $allSettings = LeaveSetting::all();
 
-            // Get user leaves for the year
-            $userLeaves = Leave::where('user_id', $requestedUserId)
-                ->whereYear('from_date', $year)
-                ->where('status', 'approved') // Only count approved leaves
-                ->get()
-                ->groupBy('leave_type');
-
-            foreach ($allSettings as $setting) {
-                $typeName = strtolower($setting->type);
-
-                // Sum the no_of_days for approved leaves of this type
-                $used = 0.0;
-                if ($userLeaves->has($setting->id)) {
-                    $used = (float) $userLeaves->get($setting->id)->sum('no_of_days');
-                }
-
-                $total = (float) $setting->days;
-
-                $key = null;
-                if (str_contains($typeName, 'casual') || str_contains($typeName, 'personal')) {
-                    $key = 'casual';
-                } elseif (str_contains($typeName, 'sick') || str_contains($typeName, 'medical')) {
-                    $key = 'sick';
-                } elseif (str_contains($typeName, 'earned') || str_contains($typeName, 'annual') || str_contains($typeName, 'vacation')) {
-                    $key = 'earned';
-                }
-
-                if ($key) {
-                    $balances[$key] = [
-                        'used' => round($used, 1),
-                        'total' => round($total, 1),
-                    ];
-                }
+            $typeBalance = $summary['by_type'][$leaveType->id] ?? null;
+            if ($typeBalance === null) {
+                continue;
             }
+
+            $balances[$key]['used'] = round($balances[$key]['used'] + $typeBalance['used'], 1);
+            $balances[$key]['total'] = round($balances[$key]['total'] + $typeBalance['allocated'], 1);
         }
 
         return $balances;

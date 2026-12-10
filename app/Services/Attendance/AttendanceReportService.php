@@ -4,14 +4,17 @@ namespace App\Services\Attendance;
 
 use App\Models\HRM\Attendance;
 use App\Models\HRM\AttendanceSetting;
+use App\Models\HRM\CompOffLedger;
 use App\Models\HRM\Department;
 use App\Models\HRM\LeaveSetting;
 use App\Models\HRM\OvertimeRequest;
+use App\Models\HRM\ReplacementLeaveRequest;
 use App\Models\User;
 use App\Services\Attendance\Contracts\PolicyResolver;
 use App\Services\Attendance\Contracts\ScheduleResolver;
 use App\Services\Attendance\DTO\DayAttendance;
 use App\Services\Attendance\DTO\ShiftSchedule;
+use App\Services\Leave\LeaveDayCalculator;
 use App\Support\Attendance\AttendanceSymbol;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
@@ -104,33 +107,40 @@ class AttendanceReportService
      */
     public function getLeaveCountsArray(int $year, int $month): array
     {
-        $datediffExpression = DB::getDriverName() === 'sqlite'
-            ? 'SUM(julianday(leaves.to_date) - julianday(leaves.from_date) + 1) as total_days'
-            : 'SUM(DATEDIFF(leaves.to_date, leaves.from_date) + 1) as total_days';
+        $monthStart = Carbon::create($year, $month, 1)->startOfDay();
+        $monthEnd = $monthStart->copy()->endOfMonth()->endOfDay();
 
         $leaveCounts = DB::table('leaves')
             ->join('leave_settings', 'leaves.leave_type', '=', 'leave_settings.id')
             ->select(
                 'leaves.user_id',
                 'leave_settings.type as leave_type',
-                DB::raw($datediffExpression)
+                'leaves.from_date',
+                'leaves.to_date',
+                'leaves.no_of_days',
+                'leaves.is_half_day'
             )
             // Approved-only, matching the engine/grid so the leave-type tallies reconcile.
-            ->where('leaves.status', 'approved')
-            ->where(function ($query) use ($year, $month) {
-                $query->whereYear('leaves.from_date', $year)
-                    ->whereMonth('leaves.from_date', $month)
-                    ->orWhereYear('leaves.to_date', $year)
-                    ->whereMonth('leaves.to_date', $month);
-            })
-            ->groupBy('leaves.user_id', 'leave_settings.type')
+            ->whereRaw('LOWER(leaves.status) = ?', ['approved'])
+            ->whereDate('leaves.from_date', '<=', $monthEnd->toDateString())
+            ->whereDate('leaves.to_date', '>=', $monthStart->toDateString())
             ->get();
 
         $leaveCountsArray = [];
+        $dayCalculator = app(LeaveDayCalculator::class);
+
         foreach ($leaveCounts as $leave) {
             $userId = $leave->user_id;
             $leaveType = $leave->leave_type;
-            $totalDays = $leave->total_days;
+            $leaveStart = Carbon::parse($leave->from_date)->startOfDay()->max($monthStart);
+            $leaveEnd = Carbon::parse($leave->to_date)->startOfDay()->min($monthEnd);
+            $daysByMonth = $dayCalculator->computeByMonth(
+                (string) $userId,
+                $leaveStart,
+                $leaveEnd,
+                (bool) $leave->is_half_day || (float) $leave->no_of_days === 0.5
+            );
+            $totalDays = $daysByMonth[$month] ?? 0.0;
 
             if (! isset($leaveCountsArray[$userId])) {
                 $leaveCountsArray[$userId] = [
@@ -239,7 +249,9 @@ class AttendanceReportService
             $restDay = ! $ctx['schedule']->isWorkingDay && ! $ctx['holiday'];
             // A holiday on the rostered rest day keeps the festival colouring AND gets the rest-day border (owner decision).
             $restDayWork = $worked_day && ! $ctx['schedule']->isWorkingDay;
-            $otApps = $otByDate->get($dateString, collect())->map(fn ($r) => AttendanceSymbol::otState($r->status))->filter()->unique();
+            // Day marks follow DAY claims only: an hourly claim (working-day overtime) never changes a mark (owner rule).
+            $otApps = $otByDate->get($dateString, collect())->reject(fn ($r) => $r->claim_type === OvertimeRequest::WORKING_DAY)
+                ->map(fn ($r) => AttendanceSymbol::otState($r->status))->filter()->unique();
             $otState = $otApps->contains(AttendanceSymbol::OT_APPROVED) ? AttendanceSymbol::OT_APPROVED
                 : ($otApps->contains(AttendanceSymbol::OT_PENDING) ? AttendanceSymbol::OT_PENDING
                 : ($otApps->contains(AttendanceSymbol::OT_DECLINED) ? AttendanceSymbol::OT_DECLINED : null));
@@ -831,9 +843,10 @@ class AttendanceReportService
     }
 
     /**
-     * The day-based overtime and replacement-leave figures of the Summary (owner policy): approved OT days paid for work on
-     * holidays and on rest days, replacement leave earned (by work date), used (by replacement date) in the period, and the
-     * replacement still open that expires within the reminder window as of the period end.
+     * The overtime and replacement-leave figures of the Summary (owner policy, hourly and day claims side by side):
+     * OT Hours = approved HOURLY claims (working-day overtime and legacy minute-based requests, the minutes the approver
+     * accepted); OT days paid for work on holidays and on rest days; replacement leave earned (by work date), used (by
+     * replacement date) in the period, and the replacement still open that expires within the reminder window as of the period end.
      *
      * @param  list<array<string, mixed>>  $rows
      * @return list<array<string, mixed>>
@@ -841,36 +854,32 @@ class AttendanceReportService
     private function withOvertimeAndReplacementTotals(array $rows, CarbonInterface $from, CarbonInterface $to): array
     {
         $ids = array_map(fn ($r) => (string) $r['employee_id'], $rows);
-        $paid = $earned = $used = [];
+        $earned = $used = [];
         $expiring = [];
+        $ot = app(OvertimeTotals::class)->forEmployees($ids, $from, $to);
         if ($ids !== []) {
-            OvertimeRequest::query()->whereIn('user_id', $ids)->where('status', 'approved')->where('compensation', 'payment')
-                ->whereIn('claim_type', ['holiday', 'rest_day'])->whereBetween('date', [$from->toDateString(), $to->toDateString()])
-                ->get(['user_id', 'claim_type', 'day_credit'])
-                ->each(function ($o) use (&$paid) {
-                    $paid[(string) $o->user_id][$o->claim_type] = ($paid[(string) $o->user_id][$o->claim_type] ?? 0) + (float) $o->day_credit;
-                });
-            \App\Models\HRM\CompOffLedger::query()->whereIn('user_id', $ids)->where('days', '>', 0)->whereBetween('work_date', [$from->toDateString(), $to->toDateString()])
+            CompOffLedger::query()->whereIn('user_id', $ids)->where('days', '>', 0)->whereBetween('work_date', [$from->toDateString(), $to->toDateString()])
                 ->get(['user_id', 'days'])->each(function ($l) use (&$earned) {
                     $earned[(string) $l->user_id] = ($earned[(string) $l->user_id] ?? 0) + (float) $l->days;
                 });
-            \App\Models\HRM\ReplacementLeaveRequest::query()->whereIn('user_id', $ids)->where('status', 'approved')
+            ReplacementLeaveRequest::query()->whereIn('user_id', $ids)->where('status', 'approved')
                 ->whereBetween('replacement_date', [$from->toDateString(), $to->toDateString()])->get(['user_id', 'days'])
                 ->each(function ($r) use (&$used) {
                     $used[(string) $r->user_id] = ($used[(string) $r->user_id] ?? 0) + (float) $r->days;
                 });
-            $comp = app(\App\Services\Attendance\CompOffService::class);
-            foreach (\App\Models\HRM\CompOffLedger::query()->whereIn('user_id', $ids)->where('days', '>', 0)->distinct()->pluck('user_id') as $uid) {
+            $comp = app(CompOffService::class);
+            foreach (CompOffLedger::query()->whereIn('user_id', $ids)->where('days', '>', 0)->distinct()->pluck('user_id') as $uid) {
                 $expiring[(string) $uid] = $comp->expiringDays((string) $uid, $to);
             }
         }
 
-        return array_map(function ($r) use ($paid, $earned, $used, $expiring) {
+        return array_map(function ($r) use ($ot, $earned, $used, $expiring) {
             $id = (string) $r['employee_id'];
+            $r['ot_hours'] = round(($ot[$id]['minutes'] ?? 0) / 60, 1);
 
             return $r + [
-                'ot_days_holiday' => round($paid[$id]['holiday'] ?? 0, 1),
-                'ot_days_rest' => round($paid[$id]['rest_day'] ?? 0, 1),
+                'ot_days_holiday' => round($ot[$id]['days_holiday_paid'] ?? 0, 1),
+                'ot_days_rest' => round($ot[$id]['days_rest_paid'] ?? 0, 1),
                 'repl_earned' => round($earned[$id] ?? 0, 1),
                 'repl_used' => round($used[$id] ?? 0, 1),
                 'repl_expiring' => round($expiring[$id] ?? 0, 1),

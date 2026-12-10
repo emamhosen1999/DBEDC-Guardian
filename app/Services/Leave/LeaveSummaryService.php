@@ -57,6 +57,10 @@ class LeaveSummaryService
         }
 
         $leaves = $leavesQuery->get();
+        $balanceSummaries = app(LeaveBalanceSummaryService::class)->summarize($users, $leaveTypes, (int) $year);
+        $dayCalculator = app(LeaveDayCalculator::class);
+        $yearStart = Carbon::create((int) $year, 1, 1)->startOfDay();
+        $yearEnd = Carbon::create((int) $year, 12, 31)->endOfDay();
 
         // Generate month labels
         $months = [
@@ -96,16 +100,50 @@ class LeaveSummaryService
             $totalPending = 0;
             $totalRejected = 0;
             $leaveTypeTotals = array_fill_keys($leaveTypeColumns, 0);
+            $monthlyTotals = array_fill_keys(array_keys($months), [
+                'approved' => 0.0,
+                'pending' => 0.0,
+                'rejected' => 0.0,
+            ]);
 
-            // Calculate monthly leave days (only approved)
+            foreach ($userLeaves as $leave) {
+                $leaveStart = Carbon::parse($leave->from_date)->startOfDay();
+                $leaveEnd = Carbon::parse($leave->to_date)->startOfDay();
+                $overlapStart = $leaveStart->greaterThan($yearStart) ? $leaveStart : $yearStart;
+                $overlapEnd = $leaveEnd->lessThan($yearEnd) ? $leaveEnd : $yearEnd;
+                $daysByMonth = $overlapEnd->lessThan($overlapStart)
+                    ? []
+                    : $dayCalculator->computeByMonth(
+                        (string) $user->getKey(),
+                        $overlapStart,
+                        $overlapEnd,
+                        (bool) ($leave->is_half_day ?? false)
+                            || (float) $leave->no_of_days === 0.5
+                    );
+                $status = strtolower((string) ($leave->status ?? ''));
+                $bucket = match ($status) {
+                    'approved' => 'approved',
+                    'new', 'pending' => 'pending',
+                    'declined', 'rejected' => 'rejected',
+                    default => null,
+                };
+
+                foreach ($daysByMonth as $month => $days) {
+                    if ($bucket !== null) {
+                        $monthlyTotals[$month][$bucket] += $days;
+                    }
+
+                    $type = $leave->leaveSetting->type ?? '';
+                    if ($bucket === 'approved' && isset($leaveTypeTotals[$type])) {
+                        $leaveTypeTotals[$type] += $days;
+                    }
+                }
+            }
+
             foreach ($months as $num => $label) {
-                $monthLeaves = $userLeaves->filter(
-                    fn ($leave) => Carbon::parse($leave->from_date)->month == $num
-                );
-
-                $approvedDays = $monthLeaves->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'approved')->sum('no_of_days');
-                $pendingDays = $monthLeaves->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'pending')->sum('no_of_days');
-                $rejectedDays = $monthLeaves->filter(fn ($l) => in_array(strtolower((string) ($l->status ?? '')), ['declined', 'rejected'], true))->sum('no_of_days');
+                $approvedDays = $monthlyTotals[$num]['approved'];
+                $pendingDays = $monthlyTotals[$num]['pending'];
+                $rejectedDays = $monthlyTotals[$num]['rejected'];
 
                 $row[$label] = $approvedDays > 0 ? $approvedDays : '';
                 $row[$label.'_pending'] = $pendingDays > 0 ? $pendingDays : '';
@@ -116,19 +154,23 @@ class LeaveSummaryService
                 $totalRejected += $rejectedDays;
             }
 
-            // Calculate leave type totals (approved only)
-            foreach ($userLeaves->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'approved') as $leave) {
-                $type = $leave->leaveSetting->type ?? '';
-                if (isset($leaveTypeTotals[$type])) {
-                    $leaveTypeTotals[$type] += $leave->no_of_days;
-                }
-            }
-
-            // Calculate detailed leave type information (used and remaining)
-            $leaveTypeDetails = $this->calculateLeaveTypeDetails($user, $leaveTypes, $userLeaves);
-
-            // Calculate balance information
-            $balanceInfo = $this->calculateLeaveBalance($user, $leaveTypes, $userLeaves);
+            $balanceInfo = $balanceSummaries[(string) $user->getKey()] ?? [
+                'total_allocated' => 0,
+                'total_used' => 0,
+                'total_balance' => 0,
+                'by_type' => [],
+            ];
+            $leaveTypeDetails = $leaveTypes->map(function (LeaveSetting $leaveType) use ($balanceInfo): array {
+                return [
+                    'type' => $leaveType->type,
+                    ...($balanceInfo['by_type'][$leaveType->id] ?? [
+                        'used' => 0,
+                        'balance' => 0,
+                        'allocated' => 0,
+                    ]),
+                ];
+            });
+            $total = $balanceInfo['total_used'];
 
             $row['total_approved'] = $totalApproved;
             $row['total_pending'] = $totalPending;
@@ -145,7 +187,7 @@ class LeaveSummaryService
             // Add detailed leave type information (used and remaining)
             foreach ($leaveTypeDetails as $typeDetail) {
                 $row[$typeDetail['type'].'_used'] = $typeDetail['used'];
-                $row[$typeDetail['type'].'_remaining'] = $typeDetail['remaining'];
+                $row[$typeDetail['type'].'_remaining'] = $typeDetail['balance'];
                 $row[$typeDetail['type'].'_allocated'] = $typeDetail['allocated'];
             }
 
@@ -195,56 +237,6 @@ class LeaveSummaryService
             'year' => $year,
             'filters' => $filters,
         ];
-    }
-
-    /**
-     * Calculate leave balance for a user
-     */
-    private function calculateLeaveBalance(User $user, $leaveTypes, $userLeaves): array
-    {
-        $totalAllocated = 0;
-        $totalUsed = 0;
-
-        foreach ($leaveTypes as $leaveType) {
-            $used = $userLeaves->where('leave_type', $leaveType->id)
-                ->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'approved')
-                ->sum('no_of_days');
-            $allocated = $leaveType->days ?? 0;
-
-            $totalAllocated += $allocated;
-            $totalUsed += $used;
-        }
-
-        return [
-            'total_allocated' => $totalAllocated,
-            'total_used' => $totalUsed,
-            'total_balance' => max(0, $totalAllocated - $totalUsed),
-        ];
-    }
-
-    /**
-     * Calculate detailed leave type information (used and remaining)
-     */
-    private function calculateLeaveTypeDetails(User $user, $leaveTypes, $userLeaves): array
-    {
-        $details = [];
-
-        foreach ($leaveTypes as $leaveType) {
-            $used = $userLeaves->where('leave_type', $leaveType->id)
-                ->filter(fn ($l) => strtolower((string) ($l->status ?? '')) === 'approved')
-                ->sum('no_of_days');
-            $allocated = $leaveType->days ?? 0;
-            $remaining = max(0, $allocated - $used);
-
-            $details[] = [
-                'type' => $leaveType->type,
-                'used' => $used,
-                'remaining' => $remaining,
-                'allocated' => $allocated,
-            ];
-        }
-
-        return $details;
     }
 
     /**

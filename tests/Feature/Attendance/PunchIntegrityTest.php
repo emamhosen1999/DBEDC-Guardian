@@ -12,9 +12,8 @@ use Tests\TestCase;
 
 /**
  * Anti-falsification guards on the punch pipeline:
- *   1. A field method that structurally requires a capture photo (geo-polygon /
- *      route-waypoint) must reject a photo-less punch (422), while non-photo
- *      methods (wifi/IP, QR) keep working with no photo.
+ *   1. Every employee mobile punch requires a valid capture photo, regardless of
+ *      attendance method; biometric terminal punches remain photo-exempt.
  *   2. GPS is not trusted blindly: an out-of-polygon punch is rejected, and an
  *      implausibly coarse client-reported accuracy is rejected — but a punch
  *      that omits accuracy (older client) is never rejected for that reason.
@@ -95,7 +94,7 @@ class PunchIntegrityTest extends TestCase
 
         $response->assertStatus(422)
             ->assertJsonPath('status', 'error')
-            ->assertJsonFragment(['message' => 'A verification photo is required for this attendance method. Please capture a photo and try again.']);
+            ->assertJsonFragment(['message' => 'A valid attendance photo is required. Please capture a photo and try again.']);
 
         $this->assertDatabaseCount('attendances', 0);
     }
@@ -121,8 +120,8 @@ class PunchIntegrityTest extends TestCase
         $this->assertDatabaseCount('attendances', 1);
     }
 
-    /** (b) A non-photo type still succeeds without a photo. */
-    public function test_non_photo_type_succeeds_without_photo(): void
+    /** Every employee mobile attendance method now requires a valid photo. */
+    public function test_non_photo_type_rejects_a_punch_without_photo(): void
     {
         $type = AttendanceType::factory()->wifiIp()->create([
             'is_active' => true,
@@ -136,6 +135,50 @@ class PunchIntegrityTest extends TestCase
         Sanctum::actingAs($user);
 
         $response = $this->postJson('/api/v1/attendance/punch', []);
+
+        $response->assertStatus(422)
+            ->assertJsonPath('status', 'error')
+            ->assertJsonFragment(['message' => 'A valid attendance photo is required. Please capture a photo and try again.']);
+
+        $this->assertDatabaseCount('attendances', 0);
+    }
+
+    public function test_mobile_punch_cannot_claim_biometric_source_to_skip_photo(): void
+    {
+        $type = AttendanceType::factory()->wifiIp()->create([
+            'is_active' => true,
+            'config' => [
+                'ip_locations' => [],
+                'validation_mode' => 'any',
+                'allow_without_network' => true,
+            ],
+        ]);
+        $user = $this->userWithType($type);
+        Sanctum::actingAs($user);
+
+        $this->postJson('/api/v1/attendance/punch', ['source' => 'biometric'])
+            ->assertStatus(422)
+            ->assertJsonPath('status', 'error');
+
+        $this->assertDatabaseCount('attendances', 0);
+    }
+
+    public function test_non_photo_type_accepts_and_stores_a_valid_mobile_photo(): void
+    {
+        Storage::fake('public');
+
+        $type = AttendanceType::factory()->wifiIp()->create([
+            'is_active' => true,
+            'config' => [
+                'ip_locations' => [],
+                'validation_mode' => 'any',
+                'allow_without_network' => true,
+            ],
+        ]);
+        $user = $this->userWithType($type);
+        Sanctum::actingAs($user);
+
+        $response = $this->postJson('/api/v1/attendance/punch', ['photo' => $this->samplePhoto()]);
 
         $response->assertOk()
             ->assertJsonPath('status', 'success')

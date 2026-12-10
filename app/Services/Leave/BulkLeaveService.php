@@ -2,7 +2,6 @@
 
 namespace App\Services\Leave;
 
-use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use Carbon\Carbon;
@@ -26,10 +25,7 @@ class BulkLeaveService
         $dates = $payload['dates'] ?? [];
         $userId = $payload['user_id'];
         $leaveTypeId = $payload['leave_type_id'];
-
-        // Get leave type info for balance calculation
-        $leaveSetting = LeaveSetting::find($leaveTypeId);
-        $user = User::find($userId);
+        $seenDates = [];
 
         foreach ($dates as $date) {
             $dateResult = [
@@ -37,10 +33,18 @@ class BulkLeaveService
                 'status' => 'valid',
                 'errors' => [],
                 'warnings' => [],
+                'leave_days' => 0.0,
             ];
 
             try {
                 $carbonDate = Carbon::parse($date);
+                $normalizedDate = $carbonDate->toDateString();
+
+                if (isset($seenDates[$normalizedDate])) {
+                    $dateResult['status'] = 'conflict';
+                    $dateResult['errors'][] = 'Duplicate leave date selected';
+                }
+                $seenDates[$normalizedDate] = true;
 
                 // Check for overlapping leaves
                 $overlapError = $this->overlapService->getOverlapErrorMessage(
@@ -60,9 +64,15 @@ class BulkLeaveService
                     $dateResult['errors'][] = 'Leave cannot be applied for past dates';
                 }
 
-                // Check if it's a weekend
-                if ($carbonDate->isWeekend()) {
-                    $dateResult['warnings'][] = 'Weekend date - may require special approval';
+                $leaveDays = app(LeaveDayCalculator::class)->compute(
+                    (string) $userId,
+                    $carbonDate,
+                    $carbonDate
+                );
+                $dateResult['leave_days'] = $leaveDays;
+                if ($leaveDays <= 0) {
+                    $dateResult['status'] = 'conflict';
+                    $dateResult['errors'][] = 'Selected date does not include a working day';
                 }
 
                 // Check if it's too far in the future (more than 1 year)
@@ -80,8 +90,10 @@ class BulkLeaveService
         }
 
         // Calculate estimated balance impact
-        $validDatesCount = collect($results)->where('status', '!=', 'conflict')->count();
-        $estimatedBalanceImpact = $this->calculateBalanceImpact($userId, $leaveTypeId, $validDatesCount);
+        $requestedDays = (float) collect($results)
+            ->where('status', '!=', 'conflict')
+            ->sum('leave_days');
+        $estimatedBalanceImpact = $this->calculateBalanceImpact($userId, $leaveTypeId, $requestedDays);
 
         return [
             'validation_results' => $results,
@@ -213,17 +225,22 @@ class BulkLeaveService
             $errors[] = 'Cannot apply leave more than one year in advance';
         }
 
+        if (app(LeaveDayCalculator::class)->compute($userId, $date, $date) <= 0) {
+            $errors[] = 'Selected date does not include a working day';
+        }
+
         return ['errors' => $errors];
     }
 
     /**
      * Calculate balance impact for the leave type
      */
-    private function calculateBalanceImpact(string $userId, int $leaveTypeId, int $requestedDays): array
+    private function calculateBalanceImpact(string $userId, int $leaveTypeId, float $requestedDays): array
     {
         $leaveSetting = LeaveSetting::find($leaveTypeId);
+        $user = User::find($userId);
 
-        if (! $leaveSetting) {
+        if (! $leaveSetting || ! $user) {
             return [
                 'leave_type' => 'Unknown',
                 'current_balance' => 0,
@@ -232,15 +249,11 @@ class BulkLeaveService
             ];
         }
 
-        // Get current year's used leave days for this type - using the same query pattern as single leave form
-        $usedDays = Leave::where('user_id', $userId)
-            ->where('leave_type', $leaveTypeId)
-            ->whereYear('from_date', now()->year)
-            ->whereIn('status', ['Approved', 'Pending'])
-            ->sum('no_of_days');
-
-        $totalAllowedDays = (float) $leaveSetting->days;
-        $currentBalance = max(0, $totalAllowedDays - $usedDays);
+        $balance = app(LeaveBalanceSummaryService::class)
+            ->summarize(collect([$user]), collect([$leaveSetting]), (int) now()->year)[(string) $user->getKey()]['by_type'][$leaveTypeId];
+        $usedDays = (float) $balance['used'];
+        $totalAllowedDays = (float) $balance['allocated'];
+        $currentBalance = (float) $balance['balance'];
         $remainingBalance = $currentBalance - $requestedDays;
 
         return [

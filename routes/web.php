@@ -8,13 +8,21 @@ use App\Http\Controllers\Admin\UserDepartmentScopeController;
 use App\Http\Controllers\Aeon\AeonController;
 use App\Http\Controllers\Aeon\AeonPageController;
 use App\Http\Controllers\ApkDownloadController;
+use App\Http\Controllers\AttachmentController;
 use App\Http\Controllers\AttendanceController;
 use App\Http\Controllers\Auth\AccountPasswordController;
 use App\Http\Controllers\BulkLeaveController;
 use App\Http\Controllers\CameraMonitoringController;
 use App\Http\Controllers\DailyWorkController;
+use App\Http\Controllers\DailyWorkExportController;
+use App\Http\Controllers\DailyWorkImportController;
+use App\Http\Controllers\DailyWorkObjectionRegisterController;
+use App\Http\Controllers\DailyWorkRegisterController;
+use App\Http\Controllers\DailyWorkReportController;
 use App\Http\Controllers\DailyWorkSummaryController;
+use App\Http\Controllers\DailyWorkSummaryDataController;
 use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\DashboardMapController;
 use App\Http\Controllers\DepartmentController;
 use App\Http\Controllers\DesignationController;
 use App\Http\Controllers\DeviceController;
@@ -39,6 +47,8 @@ use App\Http\Controllers\HRM\SettlementController;
 use App\Http\Controllers\HRM\ShiftController;
 use App\Http\Controllers\HRM\ShiftSwapController;
 use App\Http\Controllers\JurisdictionController;
+use App\Http\Controllers\JurisdictionMapController;
+use App\Http\Controllers\JurisdictionTeamController;
 use App\Http\Controllers\LeaveBalanceController;
 use App\Http\Controllers\LeaveController;
 use App\Http\Controllers\LetterController;
@@ -53,6 +63,7 @@ use App\Http\Controllers\PettyCashController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\ProfileImageController;
 use App\Http\Controllers\Quality\NcrController;
+use App\Http\Controllers\ReplacementLeaveController;
 use App\Http\Controllers\ReportingManagerCandidatesController;
 use App\Http\Controllers\RfiObjectionController;
 use App\Http\Controllers\RoleController;
@@ -70,6 +81,7 @@ use App\Models\HRM\Designation;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
+use App\Support\Navigation\LandingPage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
@@ -141,12 +153,12 @@ Route::middleware($middlewareStack)->group(function () {
     Route::middleware(['permission:core.dashboard.view'])->group(function () {
         Route::get('/dashboard', [DashboardController::class, 'index'])->name('dashboard');
         Route::get('/dashboard/command', [DashboardController::class, 'command'])->name('dashboard.command');
-        Route::get('/dashboard/map', \App\Http\Controllers\DashboardMapController::class)->name('dashboard.map');
+        Route::get('/dashboard/map', DashboardMapController::class)->name('dashboard.map');
         Route::get('/stats', [DashboardController::class, 'stats'])->name('stats');
     });
 
     // Home: the first page this person may open (main dashboard, O&M dashboard or the employee dashboard), never a 403.
-    Route::get('/home', fn (Request $request) => redirect(\App\Support\Navigation\LandingPage::for($request->user())))->name('home');
+    Route::get('/home', fn (Request $request) => redirect(LandingPage::for($request->user())))->name('home');
 
     // Employee Dashboard route
     Route::get('/employee-dashboard', [DashboardController::class, 'employeeIndex'])->name('employee-dashboard');
@@ -181,15 +193,15 @@ Route::middleware($middlewareStack)->group(function () {
 
     // Application attachments (leave, overtime, replacement leave): upload, scan, signed viewing, re-upload.
     Route::prefix('attachments')->name('attachments.')->group(function () {
-        Route::post('/stage', [\App\Http\Controllers\AttachmentController::class, 'stage'])->middleware('throttle:30,1')->name('stage');
-        Route::post('/scan', [\App\Http\Controllers\AttachmentController::class, 'scan'])->middleware('throttle:30,1')->name('scan');
-        Route::post('/scan/finalize', [\App\Http\Controllers\AttachmentController::class, 'finalize'])->name('scan.finalize');
-        Route::post('/scan/{token}/adjust', [\App\Http\Controllers\AttachmentController::class, 'adjust'])->middleware('throttle:60,1')->name('scan.adjust');
-        Route::delete('/staged/{token}', [\App\Http\Controllers\AttachmentController::class, 'discard'])->name('staged.discard');
-        Route::get('/staged/{token}/{which}', [\App\Http\Controllers\AttachmentController::class, 'stagedImage'])->whereIn('which', ['processed', 'original'])->name('staged.image');
-        Route::get('/media/{media}', [\App\Http\Controllers\AttachmentController::class, 'show'])->middleware('signed')->name('show');
-        Route::post('/{type}/{id}/request-reupload', [\App\Http\Controllers\AttachmentController::class, 'requestReupload'])->whereIn('type', ['leave', 'overtime', 'replacement'])->whereNumber('id')->name('request-reupload');
-        Route::post('/{type}/{id}/reupload', [\App\Http\Controllers\AttachmentController::class, 'submitReupload'])->whereIn('type', ['leave', 'overtime', 'replacement'])->whereNumber('id')->name('reupload');
+        Route::post('/stage', [AttachmentController::class, 'stage'])->middleware('throttle:30,1')->name('stage');
+        Route::post('/scan', [AttachmentController::class, 'scan'])->middleware('throttle:30,1')->name('scan');
+        Route::post('/scan/finalize', [AttachmentController::class, 'finalize'])->name('scan.finalize');
+        Route::post('/scan/{token}/adjust', [AttachmentController::class, 'adjust'])->middleware('throttle:60,1')->name('scan.adjust');
+        Route::delete('/staged/{token}', [AttachmentController::class, 'discard'])->name('staged.discard');
+        Route::get('/staged/{token}/{which}', [AttachmentController::class, 'stagedImage'])->whereIn('which', ['processed', 'original'])->name('staged.image');
+        Route::get('/media/{media}', [AttachmentController::class, 'show'])->middleware('signed')->name('show');
+        Route::post('/{type}/{id}/request-reupload', [AttachmentController::class, 'requestReupload'])->whereIn('type', ['leave', 'overtime', 'replacement'])->whereNumber('id')->name('request-reupload');
+        Route::post('/{type}/{id}/reupload', [AttachmentController::class, 'submitReupload'])->whereIn('type', ['leave', 'overtime', 'replacement'])->whereNumber('id')->name('reupload');
     });
 
     // Employee self-service routes
@@ -201,10 +213,15 @@ Route::middleware($middlewareStack)->group(function () {
         Route::post('/leaves/{id}/cancel', [LeaveController::class, 'cancelLeave'])->name('leaves.cancel');
         Route::get('/leaves/{id}/attachments/{mediaId}', [LeaveController::class, 'downloadAttachment'])->name('leaves.attachments.download');
         Route::delete('/leaves/{id}/attachments/{mediaId}', [LeaveController::class, 'deleteAttachment'])->name('leaves.attachments.delete');
-        Route::get('/leaves-paginate', [LeaveController::class, 'paginate'])->name('leaves.paginate');
-        Route::get('/leaves-stats', [LeaveController::class, 'stats'])->name('leaves.stats');
         Route::get('/leave-balances', [LeaveBalanceController::class, 'index'])->name('leave-balances');
         Route::get('/leave-ledger', [LeaveBalanceController::class, 'ledger'])->name('leave-ledger');
+    });
+
+    // Leave list/stats endpoints serve both employee self-service and the scoped
+    // management view. The query service still enforces owner/department scope.
+    Route::middleware(['permission:leave.own.view|leaves.view'])->group(function () {
+        Route::get('/leaves-paginate', [LeaveController::class, 'paginate'])->name('leaves.paginate');
+        Route::get('/leaves-stats', [LeaveController::class, 'stats'])->name('leaves.stats');
     });
 
     // Attendance self-service routes
@@ -225,8 +242,9 @@ Route::middleware($middlewareStack)->group(function () {
         Route::post('/attendance/overtime', [OvertimeController::class, 'store'])->name('attendance.overtime.store');
         Route::get('/attendance/overtime/check', [OvertimeController::class, 'check'])->name('attendance.overtime.check');
         Route::get('/attendance/overtime/unclaimed', [OvertimeController::class, 'unclaimed'])->name('attendance.overtime.unclaimed');
-        Route::post('/attendance/replacement', [\App\Http\Controllers\ReplacementLeaveController::class, 'store'])->name('attendance.replacement.store');
-        Route::get('/attendance/replacement/mine', [\App\Http\Controllers\ReplacementLeaveController::class, 'mine'])->name('attendance.replacement.mine');
+        Route::post('/attendance/replacement', [ReplacementLeaveController::class, 'store'])->name('attendance.replacement.store');
+        Route::get('/attendance/replacement/check', [ReplacementLeaveController::class, 'check'])->name('attendance.replacement.check');
+        Route::get('/attendance/replacement/mine', [ReplacementLeaveController::class, 'mine'])->name('attendance.replacement.mine');
         Route::get('/attendance/overtime/mine', [OvertimeController::class, 'mine'])->name('attendance.overtime.mine');
         Route::get('/attendance/comp-off/mine', [CompOffController::class, 'mine'])->name('attendance.compoff.mine');
     });
@@ -260,15 +278,15 @@ Route::middleware($middlewareStack)->group(function () {
         // Route::get('/daily-works-summary', [DailyWorkSummaryController::class, 'index'])->name('daily-works-summary');
 
         // Works register API (server-side pages, one work's detail with its history, the helpers the form needs)
-        Route::get('/daily-works/summary-data', \App\Http\Controllers\DailyWorkSummaryDataController::class)->name('dailyWorks.summaryData');
-        Route::get('/daily-works/report/inspection', [\App\Http\Controllers\DailyWorkReportController::class, 'inspection'])->name('dailyWorks.report.inspection');
-        Route::get('/daily-works/objections-register', \App\Http\Controllers\DailyWorkObjectionRegisterController::class)->name('dailyWorks.objectionsRegister');
-        Route::get('/daily-works/register', [\App\Http\Controllers\DailyWorkRegisterController::class, 'index'])->name('dailyWorks.register');
-        Route::get('/daily-works/people', [\App\Http\Controllers\DailyWorkRegisterController::class, 'people'])->name('dailyWorks.people');
-        Route::post('/daily-works/chainage-check', [\App\Http\Controllers\DailyWorkRegisterController::class, 'chainageCheck'])->name('dailyWorks.chainageCheck');
-        Route::get('/daily-works/{dailyWork}/detail', [\App\Http\Controllers\DailyWorkRegisterController::class, 'show'])->whereNumber('dailyWork')->withTrashed()->name('dailyWorks.detail');
-        Route::middleware(['permission:daily-works.status.update'])->post('/daily-works/{dailyWork}/transition', [\App\Http\Controllers\DailyWorkRegisterController::class, 'transition'])->whereNumber('dailyWork')->name('dailyWorks.transition');
-        Route::middleware(['permission:daily-works.restore'])->post('/daily-works/{dailyWork}/restore', [\App\Http\Controllers\DailyWorkRegisterController::class, 'restore'])->whereNumber('dailyWork')->withTrashed()->name('dailyWorks.restore');
+        Route::get('/daily-works/summary-data', DailyWorkSummaryDataController::class)->name('dailyWorks.summaryData');
+        Route::get('/daily-works/report/inspection', [DailyWorkReportController::class, 'inspection'])->name('dailyWorks.report.inspection');
+        Route::get('/daily-works/objections-register', DailyWorkObjectionRegisterController::class)->name('dailyWorks.objectionsRegister');
+        Route::get('/daily-works/register', [DailyWorkRegisterController::class, 'index'])->name('dailyWorks.register');
+        Route::get('/daily-works/people', [DailyWorkRegisterController::class, 'people'])->name('dailyWorks.people');
+        Route::post('/daily-works/chainage-check', [DailyWorkRegisterController::class, 'chainageCheck'])->name('dailyWorks.chainageCheck');
+        Route::get('/daily-works/{dailyWork}/detail', [DailyWorkRegisterController::class, 'show'])->whereNumber('dailyWork')->withTrashed()->name('dailyWorks.detail');
+        Route::middleware(['permission:daily-works.status.update'])->post('/daily-works/{dailyWork}/transition', [DailyWorkRegisterController::class, 'transition'])->whereNumber('dailyWork')->name('dailyWorks.transition');
+        Route::middleware(['permission:daily-works.restore'])->post('/daily-works/{dailyWork}/restore', [DailyWorkRegisterController::class, 'restore'])->whereNumber('dailyWork')->withTrashed()->name('dailyWorks.restore');
 
         Route::get('/daily-works-paginate', [DailyWorkController::class, 'paginate'])->name('dailyWorks.paginate');
         Route::get('/daily-works-all', [DailyWorkController::class, 'all'])->name('dailyWorks.all');
@@ -360,8 +378,8 @@ Route::middleware($middlewareStack)->group(function () {
     });
 
     Route::middleware(['permission:daily-works.export'])->group(function () {
-        Route::get('/daily-works/export-file/count', [\App\Http\Controllers\DailyWorkExportController::class, 'count'])->name('dailyWorks.exportCount');
-        Route::get('/daily-works/export-file', [\App\Http\Controllers\DailyWorkExportController::class, 'download'])->name('dailyWorks.exportFile');
+        Route::get('/daily-works/export-file/count', [DailyWorkExportController::class, 'count'])->name('dailyWorks.exportCount');
+        Route::get('/daily-works/export-file', [DailyWorkExportController::class, 'download'])->name('dailyWorks.exportFile');
         Route::post('/daily-works/export', [DailyWorkController::class, 'export'])->name('dailyWorks.export');
         Route::post('/daily-works-summary/export', [DailyWorkSummaryController::class, 'exportDailySummary'])->name('daily-works-summary.export');
         Route::post('/daily-works-summary/export-excel', [DailyWorkSummaryController::class, 'exportExcel'])->name('daily-works-summary.export-excel');
@@ -416,7 +434,7 @@ Route::middleware($middlewareStack)->group(function () {
     // Communications routes
 
     // Leave summary route
-    Route::middleware(['permission:leaves.view,leaves.own.view'])->get('/leave-summary', [LeaveController::class, 'summary'])->name('leave.summary');
+    Route::middleware(['permission:leaves.view|leaves.own.view'])->get('/leave-summary', [LeaveController::class, 'summary'])->name('leave.summary');
 });
 
 // Administrative routes - require specific permissions
@@ -547,11 +565,11 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::middleware(['permission:daily-works.import'])->post('/preview-import-daily-works/', [DailyWorkController::class, 'previewImport'])->name('dailyWorks.previewImport');
     Route::middleware(['permission:daily-works.import', 'throttle:10,1'])->post('/import-daily-works/', [DailyWorkController::class, 'import'])->name('dailyWorks.import');
     Route::middleware(['permission:daily-works.import'])->group(function () {
-        Route::get('/daily-works/imports', [\App\Http\Controllers\DailyWorkImportController::class, 'index'])->name('dailyWorks.imports.index');
-        Route::get('/daily-works/imports/{batch}', [\App\Http\Controllers\DailyWorkImportController::class, 'show'])->whereNumber('batch')->name('dailyWorks.imports.show');
-        Route::get('/daily-works/imports/{batch}/errors', [\App\Http\Controllers\DailyWorkImportController::class, 'errors'])->whereNumber('batch')->name('dailyWorks.imports.errors');
+        Route::get('/daily-works/imports', [DailyWorkImportController::class, 'index'])->name('dailyWorks.imports.index');
+        Route::get('/daily-works/imports/{batch}', [DailyWorkImportController::class, 'show'])->whereNumber('batch')->name('dailyWorks.imports.show');
+        Route::get('/daily-works/imports/{batch}/errors', [DailyWorkImportController::class, 'errors'])->whereNumber('batch')->name('dailyWorks.imports.errors');
     });
-    Route::middleware(['permission:daily-works.import.reverse'])->post('/daily-works/imports/{batch}/reverse', [\App\Http\Controllers\DailyWorkImportController::class, 'reverse'])->whereNumber('batch')->name('dailyWorks.imports.reverse');
+    Route::middleware(['permission:daily-works.import.reverse'])->post('/daily-works/imports/{batch}/reverse', [DailyWorkImportController::class, 'reverse'])->whereNumber('batch')->name('dailyWorks.imports.reverse');
     Route::middleware(['permission:daily-works.import'])->get('/download-daily-works-template', [DailyWorkController::class, 'downloadTemplate'])->name('dailyWorks.downloadTemplate');
     Route::middleware(['permission:daily-works.delete'])->delete('/delete-daily-work', [DailyWorkController::class, 'delete'])->name('dailyWorks.delete');
 
@@ -737,9 +755,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::get('/attendance/overtime/pending', [OvertimeController::class, 'pending'])->name('attendance.overtime.pending');
         Route::post('/attendance/overtime/{id}/approve', [OvertimeController::class, 'approve'])->name('attendance.overtime.approve');
         Route::post('/attendance/overtime/{id}/reject', [OvertimeController::class, 'reject'])->name('attendance.overtime.reject');
-        Route::get('/attendance/replacement/pending', [\App\Http\Controllers\ReplacementLeaveController::class, 'pending'])->name('attendance.replacement.pending');
-        Route::post('/attendance/replacement/{id}/approve', [\App\Http\Controllers\ReplacementLeaveController::class, 'approve'])->name('attendance.replacement.approve');
-        Route::post('/attendance/replacement/{id}/reject', [\App\Http\Controllers\ReplacementLeaveController::class, 'reject'])->name('attendance.replacement.reject');
+        Route::get('/attendance/replacement/pending', [ReplacementLeaveController::class, 'pending'])->name('attendance.replacement.pending');
+        Route::post('/attendance/replacement/{id}/approve', [ReplacementLeaveController::class, 'approve'])->name('attendance.replacement.approve');
+        Route::post('/attendance/replacement/{id}/reject', [ReplacementLeaveController::class, 'reject'])->name('attendance.replacement.reject');
     });
 
     // Attendance correction routes
@@ -1024,10 +1042,10 @@ Route::middleware(['auth', 'verified'])->group(function () {
     // Jurisdictions, historical (as-of dates, versions, team, handovers). Same permission names as the policy and the UI.
     Route::middleware(['permission:jurisdiction.view'])->group(function () {
         Route::get('/jurisdictions/overview', [JurisdictionController::class, 'overview'])->name('jurisdictions.overview');
-        Route::get('/jurisdictions/map/print', [\App\Http\Controllers\JurisdictionMapController::class, 'print'])->name('jurisdictions.map.print');
+        Route::get('/jurisdictions/map/print', [JurisdictionMapController::class, 'print'])->name('jurisdictions.map.print');
         Route::get('/jurisdictions/{jurisdiction}/timeline', [JurisdictionController::class, 'timeline'])->whereNumber('jurisdiction')->withTrashed()->name('jurisdictions.timeline');
-        Route::get('/jurisdictions/{jurisdiction}/handovers', [\App\Http\Controllers\JurisdictionTeamController::class, 'handovers'])->whereNumber('jurisdiction')->name('jurisdictions.handovers');
-        Route::get('/jurisdictions/{jurisdiction}/handovers/{handover}/report', [\App\Http\Controllers\JurisdictionMapController::class, 'handoverReport'])->whereNumber(['jurisdiction', 'handover'])->name('jurisdictions.handover.report');
+        Route::get('/jurisdictions/{jurisdiction}/handovers', [JurisdictionTeamController::class, 'handovers'])->whereNumber('jurisdiction')->name('jurisdictions.handovers');
+        Route::get('/jurisdictions/{jurisdiction}/handovers/{handover}/report', [JurisdictionMapController::class, 'handoverReport'])->whereNumber(['jurisdiction', 'handover'])->name('jurisdictions.handover.report');
     });
     Route::middleware(['permission:jurisdiction.create'])->get('/jurisdictions/geofences', [JurisdictionController::class, 'geofences'])->name('jurisdictions.geofences');
     Route::middleware(['permission:jurisdiction.restructure'])->group(function () {
@@ -1037,13 +1055,13 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::middleware(['permission:jurisdiction.retire'])->post('/jurisdictions/{jurisdiction}/retire', [JurisdictionController::class, 'retire'])->whereNumber('jurisdiction')->name('jurisdictions.retire');
     Route::middleware(['permission:jurisdiction.restore'])->post('/jurisdictions/{jurisdiction}/restore', [JurisdictionController::class, 'restore'])->whereNumber('jurisdiction')->withTrashed()->name('jurisdictions.restore');
     Route::middleware(['permission:jurisdiction.team.manage'])->prefix('/jurisdictions/{jurisdiction}/team')->whereNumber('jurisdiction')->group(function () {
-        Route::post('/members', [\App\Http\Controllers\JurisdictionTeamController::class, 'add'])->name('jurisdictions.team.add');
-        Route::post('/in-charge', [\App\Http\Controllers\JurisdictionTeamController::class, 'inCharge'])->name('jurisdictions.team.in-charge');
-        Route::post('/members/{member}/role', [\App\Http\Controllers\JurisdictionTeamController::class, 'role'])->whereNumber('member')->name('jurisdictions.team.role');
-        Route::post('/members/{member}/remove', [\App\Http\Controllers\JurisdictionTeamController::class, 'remove'])->whereNumber('member')->name('jurisdictions.team.remove');
-        Route::get('/suggestions', [\App\Http\Controllers\JurisdictionTeamController::class, 'suggestions'])->name('jurisdictions.team.suggestions');
-        Route::get('/handovers/{handover}/transfer-preview', [\App\Http\Controllers\JurisdictionTeamController::class, 'transferPreview'])->whereNumber('handover')->name('jurisdictions.handover.preview');
-        Route::post('/handovers/{handover}/transfer', [\App\Http\Controllers\JurisdictionTeamController::class, 'transfer'])->whereNumber('handover')->name('jurisdictions.handover.transfer');
+        Route::post('/members', [JurisdictionTeamController::class, 'add'])->name('jurisdictions.team.add');
+        Route::post('/in-charge', [JurisdictionTeamController::class, 'inCharge'])->name('jurisdictions.team.in-charge');
+        Route::post('/members/{member}/role', [JurisdictionTeamController::class, 'role'])->whereNumber('member')->name('jurisdictions.team.role');
+        Route::post('/members/{member}/remove', [JurisdictionTeamController::class, 'remove'])->whereNumber('member')->name('jurisdictions.team.remove');
+        Route::get('/suggestions', [JurisdictionTeamController::class, 'suggestions'])->name('jurisdictions.team.suggestions');
+        Route::get('/handovers/{handover}/transfer-preview', [JurisdictionTeamController::class, 'transferPreview'])->whereNumber('handover')->name('jurisdictions.handover.preview');
+        Route::post('/handovers/{handover}/transfer', [JurisdictionTeamController::class, 'transfer'])->whereNumber('handover')->name('jurisdictions.handover.transfer');
     });
 });
 

@@ -4,12 +4,12 @@ namespace App\Http\Controllers\HRM;
 
 use App\Http\Controllers\Controller;
 use App\Models\HRM\Attendance;
-use App\Models\HRM\OvertimeRequest;
 use App\Models\HRM\Payroll;
 use App\Models\HRM\Payslip;
 use App\Models\PettyCashLoan;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
+use App\Services\Attendance\OvertimeTotals;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -111,11 +111,8 @@ class PayrollController extends Controller
                     ->where('status', 'leave')
                     ->count();
 
-                // Approved Overtime
-                $otHours = (float) OvertimeRequest::where('user_id', $emp->employee_id)
-                    ->whereBetween('date', [$start->toDateString(), $end->toDateString()])
-                    ->where('status', 'approved')
-                    ->sum('overtime_hours');
+                // Approved hourly overtime (working-day claims and legacy requests; overtime_requests has no overtime_hours column).
+                $otHours = (float) app(OvertimeTotals::class)->forEmployee((string) $emp->employee_id, $start, $end)['hours'];
 
                 $hourlyRate = round($basicSalary / 208, 2); // standard 26 days * 8 hours
                 $otAmount = round($otHours * $hourlyRate * 2, 2); // 2x basic under BLA s.108

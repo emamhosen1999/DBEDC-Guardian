@@ -5,6 +5,9 @@ namespace Tests\Feature\Attendance;
 use App\Models\HRM\Attendance;
 use App\Models\HRM\AttendanceSetting;
 use App\Models\HRM\Department;
+use App\Models\HRM\Holiday;
+use App\Models\HRM\Leave;
+use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Attendance\AttendanceReportService;
 use Carbon\Carbon;
@@ -23,6 +26,7 @@ class AttendanceAnalyticsTest extends TestCase
     use RefreshDatabase;
 
     private User $alice;
+
     private User $bob;
 
     protected function setUp(): void
@@ -95,6 +99,31 @@ class AttendanceAnalyticsTest extends TestCase
         // Lateness counts from the end of the 15-minute grace: 09:45 is 30 minutes late.
         $this->assertSame(1, collect($b['punctuality']['buckets'])->firstWhere('bucket', '16–30 min')['count']);
         $this->assertEqualsWithDelta(30.0, $b['punctuality']['average_late_minutes'], 0.01);
+    }
+
+    public function test_monthly_leave_counts_use_working_days_and_exclude_holidays(): void
+    {
+        $leaveType = LeaveSetting::factory()->create(['type' => 'Casual']);
+        Leave::query()->create([
+            'user_id' => $this->bob->employee_id,
+            'leave_type' => $leaveType->id,
+            'from_date' => '2026-05-29',
+            'to_date' => '2026-06-02',
+            'no_of_days' => 3,
+            'reason' => 'Cross-month leave',
+            'status' => 'approved',
+        ]);
+        Holiday::query()->create([
+            'title' => 'Leave count holiday',
+            'from_date' => '2026-06-02',
+            'to_date' => '2026-06-02',
+            'is_active' => true,
+            'recurrence_pattern' => 'none',
+        ]);
+
+        $counts = app(AttendanceReportService::class)->getLeaveCountsArray(2026, 6);
+
+        $this->assertSame(1.0, $counts[$this->bob->employee_id]['Casual']);
     }
 
     public function test_work_on_a_day_off_never_pushes_the_rate_past_100_percent(): void

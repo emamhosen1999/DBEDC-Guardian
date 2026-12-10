@@ -4,6 +4,7 @@ namespace Tests\Feature\Map;
 
 use App\Models\DailyWork;
 use App\Models\HRM\Attendance;
+use App\Models\HRM\AttendanceLocationPoint;
 use App\Models\HRM\Department;
 use App\Models\User;
 use App\Services\Access\DepartmentScope;
@@ -197,6 +198,29 @@ class MapLayerRegistryTest extends TestCase
         $this->assertSame('active', $person['status']);
         $this->assertSame('Mirer Bazar', $person['punch_in']['address']);
         $this->assertSame('07:23:00', $person['punch_in']['time']);
+    }
+
+    public function test_attendance_layer_draws_the_recorded_route_from_punch_in_to_latest_point(): void
+    {
+        $viewer = $this->person($this->d1, ['core.dashboard.view', 'attendance.view'], 'Administrator');
+        $attendance = Attendance::create([
+            'user_id' => $viewer->employee_id,
+            'date' => now()->toDateString(),
+            'punchin' => now()->setTime(7, 23),
+            'punchin_location' => json_encode(['lat' => 23.9, 'lng' => 90.4]),
+        ]);
+        AttendanceLocationPoint::query()->create([
+            'attendance_id' => $attendance->id,
+            'captured_at' => now()->setTime(12, 0),
+            'latitude' => 24.0,
+            'longitude' => 90.5,
+        ]);
+
+        $layer = collect($this->registry()->build($viewer, MapFilter::today())['layers'])
+            ->firstWhere('key', 'workforce.punches');
+        $route = collect($layer['features'])->firstWhere('shape', 'route');
+
+        $this->assertSame([[23.9, 90.4], [24.0, 90.5]], $route['path']);
     }
 
     public function test_payload_contract(): void

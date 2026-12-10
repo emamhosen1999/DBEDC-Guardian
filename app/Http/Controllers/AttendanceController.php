@@ -26,6 +26,7 @@ use App\Services\Attendance\AttendanceStatusService;
 use App\Services\Attendance\AttendanceValidatorFactory;
 use App\Services\Attendance\Contracts\ScheduleResolver;
 use App\Services\Attendance\HolidayService;
+use App\Services\Attendance\OvertimeTotals;
 use App\Services\Attendance\RosterService;
 use App\Services\Attendance\UpcomingShiftService;
 use App\Services\Map\MapLayerRegistry;
@@ -946,6 +947,12 @@ class AttendanceController extends Controller
                 $currentMonth, $currentYear, $isGlobalScope, $userId, false, null,
                 $isGlobalScope ? $this->visibleEmployeeIds(Auth::user()) : null
             );
+
+            // My Attendance: the approved overtime of the month, hourly claims in hours and day claims in days.
+            if ($userId !== null) {
+                $from = Carbon::create($currentYear, $currentMonth, 1)->startOfDay();
+                $stats['overtime'] = app(OvertimeTotals::class)->forEmployee((string) $userId, $from, $from->copy()->endOfMonth());
+            }
 
             return response()->json([
                 'stats' => $stats,

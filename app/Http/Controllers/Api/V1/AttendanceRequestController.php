@@ -4,17 +4,17 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Api\V1\Concerns\ResolvesTeamMembers;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Attendance\StoreOvertimeClaimRequest;
 use App\Http\Responses\ApiResponse;
 use App\Models\HRM\AttendanceRegularization;
-use App\Http\Requests\Attendance\StoreOvertimeClaimRequest;
 use App\Models\HRM\Designation;
 use App\Models\HRM\OvertimeRequest;
 use App\Models\HRM\RosterDay;
 use App\Models\HRM\Shift;
 use App\Models\HRM\ShiftSwapRequest;
 use App\Models\User;
-use App\Services\Attendance\AttendanceApprovalService;
 use App\Services\Attachments\AttachmentAccess;
+use App\Services\Attendance\AttendanceApprovalService;
 use App\Services\Attendance\CompOffService;
 use App\Services\Attendance\OvertimeEligibilityService;
 use App\Services\Attendance\OvertimeService;
@@ -162,11 +162,10 @@ class AttendanceRequestController extends Controller
     /** Can this day be claimed, and for how much? */
     public function overtimeCheck(Request $request): JsonResponse
     {
-        $data = $request->validate(['date' => 'required|date', 'declared_end_time' => 'nullable|date_format:H:i']);
+        $data = $request->validate(['date' => 'required|date']);
         $date = Carbon::parse($data['date']);
-        $end = ! empty($data['declared_end_time']) ? Carbon::parse($date->toDateString().' '.$data['declared_end_time']) : null;
 
-        return $this->successResponse(app(OvertimeEligibilityService::class)->evaluate((string) $request->user()->id, $date, $end));
+        return $this->successResponse(app(OvertimeEligibilityService::class)->evaluate((string) $request->user()->id, $date));
     }
 
     /** "Overtime worked, not claimed": rest-day and holiday work with the credit worked out. */
@@ -177,7 +176,7 @@ class AttendanceRequestController extends Controller
 
     private function presentOvertime(OvertimeRequest $ot, Request $request): array
     {
-        return $ot->toArray() + ['legacy' => $ot->isLegacy(), 'attachments' => app(AttachmentAccess::class)->present($ot, $request->user(), true)];
+        return $ot->toArray() + $ot->presentationFields() + ['attachments' => app(AttachmentAccess::class)->present($ot, $request->user(), true)];
     }
 
     public function myOvertime(Request $request): JsonResponse
@@ -257,7 +256,8 @@ class AttendanceRequestController extends Controller
             $request->boolean('grant_comp_off'),
             $request->input('compensation'),
             $request->filled('adjusted_credit') ? (float) $request->input('adjusted_credit') : null,
-            $request->input('adjust_reason')
+            $request->input('adjust_reason'),
+            $request->filled('adjusted_minutes') ? (int) $request->input('adjusted_minutes') : null
         );
 
         if ($res['success'] ?? false) {

@@ -40,7 +40,7 @@ final class AttendancePunchesLayer extends MapLayer
 
     public function geometry(): array
     {
-        return [self::POINT];
+        return [self::POINT, self::ROUTE];
     }
 
     public function permissions(): array
@@ -50,7 +50,7 @@ final class AttendancePunchesLayer extends MapLayer
 
     public function tables(): array
     {
-        return ['attendances'];
+        return ['attendances', 'attendance_location_points'];
     }
 
     public function fields(): array
@@ -85,7 +85,7 @@ final class AttendancePunchesLayer extends MapLayer
 
     public function source(): string
     {
-        return 'Attendance punches (same source as the Daily Timesheet map), latest day of the range';
+        return 'Attendance punches and GPS samples recorded during attendance periods';
     }
 
     protected function collect(User $viewer, MapFilter $filter, CorridorGeometry $geometry, LayerResult $out): void
@@ -107,14 +107,59 @@ final class AttendancePunchesLayer extends MapLayer
         foreach ($rows as $row) {
             $in = $this->place($row['punchin_location'] ?? null);
             $outLoc = $this->place($row['punchout_location'] ?? null);
-            $here = $outLoc ?? $in;
+            $lastCycle = collect($row['cycles'] ?? [])->last();
+            $lastTracePoint = collect($lastCycle['location_trace'] ?? [])->last();
+            $here = $outLoc ?? $this->place($lastTracePoint) ?? $in;
+
+            foreach ($row['cycles'] ?? [] as $index => $cycle) {
+                $path = [];
+                $cycleIn = $this->place($cycle['punchin_location'] ?? null);
+                $cycleOut = $this->place($cycle['punchout_location'] ?? null);
+
+                if ($cycleIn !== null) {
+                    $path[] = [$cycleIn['lat'], $cycleIn['lng']];
+                }
+
+                foreach ($cycle['location_trace'] ?? [] as $point) {
+                    $location = $this->place($point);
+
+                    if ($location !== null) {
+                        $path[] = [$location['lat'], $location['lng']];
+                    }
+                }
+
+                if ($cycleOut !== null) {
+                    $path[] = [$cycleOut['lat'], $cycleOut['lng']];
+                }
+
+                $path = array_values(array_filter($path, fn ($point, $key) => $key === 0 || $point !== $path[$key - 1], ARRAY_FILTER_USE_BOTH));
+
+                if (count($path) > 1 && count(array_unique(array_map('serialize', $path))) > 1) {
+                    $attendanceId = $cycle['attendance_id'] ?? $index;
+                    $employeeId = $row['employee_id'] ?? $row['user_id'];
+                    $out->add($this->feature('route', $employeeId.'-'.$attendanceId, (string) $row['name'].' attendance trace', [
+                        'day' => AttendanceSymbol::PRESENT.' '.AttendanceSymbol::TERM_PRESENT,
+                        'status' => ($cycle['is_complete'] ?? false) ? 'Done' : 'Active',
+                        'designation' => $row['designation'] ?? null,
+                        'punch_in' => $this->stamp($cycle['punchin_time'] ?? null, $cycleIn),
+                        'punch_out' => $this->stamp($cycle['punchout_time'] ?? null, $cycleOut),
+                    ], 'info', [
+                        'path' => $path,
+                        'lat' => $path[0][0],
+                        'lng' => $path[0][1],
+                        'attendance_id' => $attendanceId,
+                    ]));
+                }
+            }
+
             if ($here === null) {
                 $out->skip();
 
                 continue;
             }
+            $employeeId = (string) ($row['employee_id'] ?? $row['user_id']);
             $done = ($row['status'] ?? 'active') === 'completed';
-            $out->add($this->feature('point', (string) $row['employee_id'], (string) $row['name'], [
+            $out->add($this->feature('point', $employeeId, (string) $row['name'], [
                 // A person on this map has punched: the register's √ with the shared wording.
                 'day' => AttendanceSymbol::PRESENT.' '.AttendanceSymbol::TERM_PRESENT,
                 'status' => $done ? 'Done' : 'Active',
@@ -124,7 +169,7 @@ final class AttendancePunchesLayer extends MapLayer
             ], $done ? 'info' : 'good', [
                 'lat' => $here['lat'], 'lng' => $here['lng'],
                 'person' => [
-                    'employee_id' => (string) $row['employee_id'],
+                    'employee_id' => $employeeId,
                     'name' => (string) $row['name'],
                     'designation' => $row['designation'] ?? null,
                     'department' => $row['department'] ?? null,

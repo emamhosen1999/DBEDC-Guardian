@@ -6,9 +6,15 @@ use App\Models\DailyWork;
 use App\Models\HRM\AttendanceType;
 use App\Models\RfiObjection;
 use App\Models\User;
+use App\Services\Attendance\Contracts\ScheduleResolver;
+use App\Services\Attendance\DTO\ShiftSchedule;
+use App\Services\Leave\LeaveOverlapService;
+use Carbon\Carbon;
+use Carbon\CarbonInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Spatie\Permission\Models\Role;
 use Tests\Concerns\GrantsAttendancePermissions;
@@ -18,6 +24,18 @@ class MobileSyncApiTest extends TestCase
 {
     use GrantsAttendancePermissions;
     use RefreshDatabase;
+
+    private function sampleAttendancePhoto(): string
+    {
+        $image = imagecreatetruecolor(16, 16);
+        imagefill($image, 0, 0, imagecolorallocate($image, 90, 120, 160));
+        ob_start();
+        imagepng($image);
+        $png = (string) ob_get_clean();
+        imagedestroy($image);
+
+        return 'data:image/png;base64,'.base64_encode($png);
+    }
 
     public function test_guest_cannot_access_mobile_sync_endpoints(): void
     {
@@ -153,8 +171,9 @@ class MobileSyncApiTest extends TestCase
             ->assertJsonPath('data.results.0.status', 'applied')
             ->assertJsonPath('data.results.1.status', 'applied');
 
-        $this->assertDatabaseMissing('leaves', [
+        $this->assertDatabaseHas('leaves', [
             'id' => $leaveId,
+            'status' => 'cancelled',
         ]);
 
         $this->assertDatabaseHas('daily_works', [
@@ -174,6 +193,7 @@ class MobileSyncApiTest extends TestCase
 
     public function test_sync_push_applies_leave_apply_mutation(): void
     {
+        $this->bindAllWorkingDays();
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
 
@@ -210,12 +230,14 @@ class MobileSyncApiTest extends TestCase
             ->assertJsonPath('data.results.0.data.record.from_date', $fromDate)
             ->assertJsonPath('data.results.0.data.record.to_date', $toDate)
             ->assertJsonPath('data.results.0.data.record.reason', 'Sync leave apply request')
-            ->assertJsonPath('data.results.0.data.record.status', 'pending');
+            ->assertJsonPath('data.results.0.data.record.no_of_days', 2)
+            ->assertJsonPath('data.results.0.data.record.status', 'approved');
 
         $this->assertDatabaseHas('leaves', [
             'leave_type' => $leaveTypeId,
             'reason' => 'Sync leave apply request',
-            'status' => 'pending',
+            'no_of_days' => 2,
+            'status' => 'approved',
         ]);
 
         $this->assertDatabaseHas('mobile_sync_mutations', [
@@ -231,11 +253,16 @@ class MobileSyncApiTest extends TestCase
     {
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
-        $this->insertLeaveForUser($user->id, $leaveTypeId, now()->subMinute()->toDateTimeString());
+        $overlapDate = now()->addDays(1)->toDateString();
+        $this->insertLeaveForUser($user->id, $leaveTypeId, now()->subMinute()->toDateTimeString(), $overlapDate);
+        $overlapDay = Carbon::parse($overlapDate);
+        $this->assertNotNull(app(LeaveOverlapService::class)->getOverlapErrorMessage(
+            (string) $user->getKey(),
+            $overlapDay,
+            $overlapDay
+        ));
 
         Sanctum::actingAs($user);
-
-        $overlapDate = now()->addDays(1)->toDateString();
 
         $response = $this->postJson('/api/v1/sync/push', [
             'mutations' => [
@@ -260,7 +287,10 @@ class MobileSyncApiTest extends TestCase
             ->assertJsonPath('data.summary.duplicate', 0)
             ->assertJsonPath('data.summary.failed', 1)
             ->assertJsonPath('data.results.0.status', 'failed')
-            ->assertJsonPath('data.results.0.message', 'Leave dates overlap with an existing leave request.');
+            ->assertJsonPath(
+                'data.results.0.message',
+                '"SyncLeaveType" leave already exists for: '.$overlapDate
+            );
 
         $this->assertSame(1, DB::table('leaves')->count());
 
@@ -489,6 +519,8 @@ class MobileSyncApiTest extends TestCase
 
     public function test_sync_push_applies_attendance_punch_mutation(): void
     {
+        Storage::fake('public');
+
         $attendanceType = AttendanceType::factory()->wifiIp()->create([
             'is_active' => true,
             'config' => [
@@ -510,7 +542,7 @@ class MobileSyncApiTest extends TestCase
                     'idempotency_key' => 'attendance-punch-'.$user->id,
                     'module' => 'attendance',
                     'action' => 'punch',
-                    'payload' => [],
+                    'payload' => ['photo' => $this->sampleAttendancePhoto()],
                 ],
             ],
         ]);
@@ -537,6 +569,39 @@ class MobileSyncApiTest extends TestCase
             'action' => 'punch',
             'status' => 'applied',
         ]);
+    }
+
+    public function test_sync_push_rejects_an_employee_punch_without_a_photo(): void
+    {
+        $attendanceType = AttendanceType::factory()->wifiIp()->create([
+            'is_active' => true,
+            'config' => [
+                'ip_locations' => [],
+                'validation_mode' => 'any',
+                'allow_without_network' => true,
+            ],
+        ]);
+        $user = $this->grantPunch(User::factory()->create([
+            'attendance_type_id' => $attendanceType->id,
+        ]));
+
+        Sanctum::actingAs($user);
+
+        $response = $this->postJson('/api/v1/sync/push', [
+            'mutations' => [[
+                'idempotency_key' => 'attendance-photo-required-'.$user->id,
+                'module' => 'attendance',
+                'action' => 'punch',
+                'payload' => ['source' => 'biometric'],
+            ]],
+        ]);
+
+        $response->assertOk()
+            ->assertJsonPath('data.summary.failed', 1)
+            ->assertJsonPath('data.results.0.status', 'failed')
+            ->assertJsonPath('data.results.0.message', 'A valid attendance photo is required. Please capture a photo and try again.');
+
+        $this->assertDatabaseCount('attendances', 0);
     }
 
     public function test_sync_push_fails_attendance_mutation_without_active_attendance_type(): void
@@ -590,6 +655,22 @@ class MobileSyncApiTest extends TestCase
         ]);
     }
 
+    private function bindAllWorkingDays(): void
+    {
+        $this->app->bind(ScheduleResolver::class, fn () => new class implements ScheduleResolver
+        {
+            public function resolve(int|string $userId, CarbonInterface $date): ShiftSchedule
+            {
+                return new ShiftSchedule(
+                    start: $date->copy()->setTime(9, 0), end: $date->copy()->setTime(17, 0),
+                    crossesMidnight: false, graceInMinutes: 0, graceOutMinutes: 0,
+                    fullDayMinutes: 480, halfDayMinutes: 240, minPresentMinutes: 0,
+                    breakMinutes: 0, isWorkingDay: true, isScheduled: true,
+                );
+            }
+        });
+    }
+
     private function createLeaveType(): int
     {
         return (int) DB::table('leave_settings')->insertGetId([
@@ -608,12 +689,13 @@ class MobileSyncApiTest extends TestCase
         ]);
     }
 
-    private function insertLeaveForUser(string $userId, int $leaveTypeId, string $updatedAt): int
+    private function insertLeaveForUser(string $userId, int $leaveTypeId, string $updatedAt, ?string $leaveDate = null): int
     {
+        $leaveDate ??= now()->addDays(1)->toDateString();
         $payload = [
             'leave_type' => $leaveTypeId,
-            'from_date' => now()->addDays(1)->toDateString(),
-            'to_date' => now()->addDays(1)->toDateString(),
+            'from_date' => $leaveDate,
+            'to_date' => $leaveDate,
             'no_of_days' => 1,
             'reason' => 'Sync leave payload',
             'status' => 'New',

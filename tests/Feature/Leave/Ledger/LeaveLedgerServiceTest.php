@@ -30,6 +30,29 @@ class LeaveLedgerServiceTest extends TestCase
     }
 
     /** @test */
+    public function available_balance_includes_approved_leave_without_double_counting_posted_consumption(): void
+    {
+        $u = User::factory()->create();
+        $t = LeaveSetting::factory()->create();
+        $svc = app(LeaveLedgerService::class);
+        $svc->post($u->id, $t->id, 2026, 'opening', 10);
+
+        Leave::create([
+            'user_id' => $u->id, 'leave_type' => $t->id, 'from_date' => '2026-04-01',
+            'to_date' => '2026-04-02', 'no_of_days' => 2, 'reason' => 'Missing ledger entry',
+            'status' => 'approved',
+        ]);
+        $postedLeave = Leave::create([
+            'user_id' => $u->id, 'leave_type' => $t->id, 'from_date' => '2026-04-03',
+            'to_date' => '2026-04-05', 'no_of_days' => 3, 'reason' => 'Already posted',
+            'status' => 'approved',
+        ]);
+        $svc->post($u->id, $t->id, 2026, 'consumption', -3, 'leave', $postedLeave->id);
+
+        $this->assertSame(5.0, $svc->available($u->id, $t->id, now()->setYear(2026)));
+    }
+
+    /** @test */
     public function reverse_consumption_restores_the_balance_and_is_idempotent(): void
     {
         $u = User::factory()->create();

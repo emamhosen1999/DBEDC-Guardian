@@ -102,7 +102,7 @@ class MobileSyncEngineHardeningTest extends TestCase
 
     // ── Bug 2: deletes surface as tombstones ────────────────────────────────
 
-    public function test_hard_deleted_leave_surfaces_as_a_tombstone_on_pull(): void
+    public function test_cancelled_leave_surfaces_as_a_tombstone_on_pull(): void
     {
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
@@ -110,7 +110,7 @@ class MobileSyncEngineHardeningTest extends TestCase
 
         Sanctum::actingAs($user);
 
-        // Cancel (hard delete) the leave through the sync push channel.
+        // Cancel the leave through the sync push channel while retaining its audit history.
         $this->postJson('/api/v1/sync/push', [
             'mutations' => [[
                 'idempotency_key' => 'cancel-'.$leaveId,
@@ -120,21 +120,17 @@ class MobileSyncEngineHardeningTest extends TestCase
             ]],
         ])->assertOk()->assertJsonPath('data.summary.applied', 1);
 
-        $this->assertDatabaseMissing('leaves', ['id' => $leaveId]);
-        $this->assertDatabaseHas('sync_tombstones', [
-            'user_id' => $user->id,
-            'module' => 'leaves',
-            'entity_id' => $leaveId,
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leaveId,
+            'status' => 'cancelled',
         ]);
-
-        // A device pulling from the beginning must be told to evict the row.
+        // A device pulling from the beginning receives the cancellation as a row update.
         $response = $this->getJson('/api/v1/sync/pull?modules[]=leaves&cursor[leaves]=0&limit=50')->assertOk();
-
-        $tombstone = collect($response->json('data.changes.leaves'))
+        $cancelledLeave = collect($response->json('data.changes.leaves'))
             ->firstWhere('id', $leaveId);
 
-        $this->assertNotNull($tombstone, 'The cancelled leave must appear as a tombstone.');
-        $this->assertTrue((bool) ($tombstone['deleted'] ?? false));
+        $this->assertNotNull($cancelledLeave, 'The cancelled leave must appear in the delta feed.');
+        $this->assertSame('cancelled', $cancelledLeave['status']);
     }
 
     // ── Bug 3a: bounded captured_at honoured / out-of-bounds rejected ────────
@@ -254,7 +250,7 @@ class MobileSyncEngineHardeningTest extends TestCase
         $this->assertSame(1, Attendance::where('user_id', $user->id)->whereNull('punchout')->count());
     }
 
-    public function test_replayed_leave_cancel_records_a_single_tombstone(): void
+    public function test_replayed_leave_cancel_cancels_once_without_a_delete_tombstone(): void
     {
         $user = User::factory()->create([]);
         $leaveTypeId = $this->createLeaveType();
@@ -274,8 +270,11 @@ class MobileSyncEngineHardeningTest extends TestCase
         $this->postJson('/api/v1/sync/push', $payload)->assertOk()->assertJsonPath('data.summary.applied', 1);
         $this->postJson('/api/v1/sync/push', $payload)->assertOk()->assertJsonPath('data.summary.duplicate', 1);
 
-        // The idempotent replay must NOT append a second tombstone.
-        $this->assertSame(1, DB::table('sync_tombstones')->where('entity_id', $leaveId)->count());
+        $this->assertDatabaseHas('leaves', [
+            'id' => $leaveId,
+            'status' => 'cancelled',
+        ]);
+        $this->assertSame(0, DB::table('sync_tombstones')->where('entity_id', $leaveId)->count());
     }
 
     // ── Fixtures ────────────────────────────────────────────────────────────

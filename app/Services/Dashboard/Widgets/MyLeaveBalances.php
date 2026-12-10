@@ -2,11 +2,12 @@
 
 namespace App\Services\Dashboard\Widgets;
 
-use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveLedger;
 use App\Models\HRM\LeaveSetting;
 use App\Models\User;
 use App\Services\Dashboard\DashboardWidget;
+use App\Services\Leave\LeaveBalanceSummaryService;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * The viewer's own leave balance per type, from the immutable ledger (the same source
@@ -80,44 +81,39 @@ final class MyLeaveBalances extends DashboardWidget
     {
         $me = $this->id($viewer);
         $year = now()->year;
-
-        $ledger = LeaveLedger::query()
-            ->where('user_id', $me)
-            ->where('period_year', $year)
+        $leaveTypes = LeaveSetting::query()
+            ->where('type', '!=', 'Weekend')
             ->orderBy('id')
-            ->get(['id', 'leave_type', 'txn_type', 'amount', 'balance_after']);
+            ->get();
+        $balance = app(LeaveBalanceSummaryService::class)
+            ->summarize(collect([$viewer]), $leaveTypes, $year)[(string) $viewer->getKey()] ?? null;
 
-        if ($ledger->isNotEmpty()) {
-            $names = LeaveSetting::query()->whereIn('id', $ledger->pluck('leave_type')->unique())->pluck('type', 'id');
-
-            $items = $ledger->groupBy('leave_type')->map(function ($transactions, $typeId) use ($names): array {
-                $sum = fn (array $kinds): float => (float) $transactions->whereIn('txn_type', $kinds)->sum('amount');
-                $total = $sum(['opening']) + $sum(['accrual']) + $sum(['carry_forward']);
-                $used = -$sum(['consumption', 'consumption_reversal']);
-                $remaining = (float) ($transactions->last()->balance_after ?? ($total - $used));
-
-                return $this->row($typeId, (string) ($names[$typeId] ?? 'Leave'), $remaining, $total, $used);
-            })->values()->all();
-
-            return $this->withKpi(['year' => $year, 'basis' => 'ledger', 'rows' => $items]);
+        if ($balance === null) {
+            return ['year' => $year, 'basis' => 'policy_default', 'rows' => []];
         }
 
-        // No ledger yet: policy default entitlement less approved leave this year.
-        $used = Leave::query()
-            ->where('user_id', $me)
-            ->whereRaw('LOWER(status) = ?', ['approved'])
-            ->whereYear('from_date', $year)
-            ->get(['leave_type', 'no_of_days'])
-            ->groupBy('leave_type')
-            ->map(fn ($leaves) => (float) $leaves->sum('no_of_days'));
+        $basis = Schema::hasTable('leave_ledger')
+            && LeaveLedger::query()->where('user_id', $me)->where('period_year', $year)->exists()
+            ? 'ledger'
+            : 'policy_default';
 
-        $items = LeaveSetting::query()->orderBy('id')->get(['id', 'type', 'days'])->map(function (LeaveSetting $setting) use ($used): array {
-            $taken = (float) ($used[$setting->id] ?? 0);
+        $items = $leaveTypes->map(function (LeaveSetting $setting) use ($balance): array {
+            $typeBalance = $balance['by_type'][$setting->id] ?? [
+                'allocated' => 0,
+                'used' => 0,
+                'balance' => 0,
+            ];
 
-            return $this->row($setting->id, (string) $setting->type, max(0.0, (float) $setting->days - $taken), (float) $setting->days, $taken);
+            return $this->row(
+                $setting->id,
+                (string) $setting->type,
+                (float) $typeBalance['balance'],
+                (float) $typeBalance['allocated'],
+                (float) $typeBalance['used']
+            );
         })->values()->all();
 
-        return $this->withKpi(['year' => $year, 'basis' => 'policy_default', 'rows' => $items]);
+        return $this->withKpi(['year' => $year, 'basis' => $basis, 'rows' => $items]);
     }
 
     /**

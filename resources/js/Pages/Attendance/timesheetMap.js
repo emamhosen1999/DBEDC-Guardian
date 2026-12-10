@@ -53,7 +53,11 @@ export function buildPeople(rows, date, timesheetHref) {
     for (const row of Array.isArray(rows) ? rows : []) {
         const inn = placeOf(row.punchin_location);
         const out = placeOf(row.punchout_location);
-        const here = out ?? inn;
+        const latestCycle = Array.isArray(row.cycles) ? row.cycles.at(-1) : null;
+        const traces = (Array.isArray(latestCycle?.location_trace) ? latestCycle.location_trace : [])
+            .map(placeOf)
+            .filter(Boolean);
+        const here = out ?? traces.at(-1) ?? inn;
         if (!here) { unplaced += 1; continue; }
         const done = (row.status ?? 'active') === 'completed';
         const id = String(row.employee_id ?? row.user_id);
@@ -92,24 +96,51 @@ export function buildPeople(rows, date, timesheetHref) {
     return { features, unplaced };
 }
 
-/** The straight line between the punch-in and punch-out of each finished employee (what the earlier card drew). */
+/** Route each attendance period through its recorded location samples, using punch endpoints when available. */
 export function buildTrajectories(rows) {
     const features = [];
     for (const row of Array.isArray(rows) ? rows : []) {
-        const inn = placeOf(row.punchin_location);
-        const out = placeOf(row.punchout_location);
-        if (!inn || !out || !row.punchout_time) continue;
-        if (inn.lat === out.lat && inn.lng === out.lng) continue;
-        const id = String(row.employee_id ?? row.user_id);
-        features.push({
-            id: `${TRAJECTORY_LAYER}:${id}`,
-            shape: 'route',
-            title: `${row.name ?? 'Unknown'}: punch in to punch out`,
-            tone: 'info',
-            fields: [{ label: 'Employee', value: String(row.name ?? 'Unknown') }, { label: 'Punch in', value: stamp(row.punchin_time, inn) ?? '' }, { label: 'Punch out', value: stamp(row.punchout_time, out) ?? '' }].filter((f) => f.value),
-            path: [[inn.lat, inn.lng], [out.lat, out.lng]],
-            lat: (inn.lat + out.lat) / 2,
-            lng: (inn.lng + out.lng) / 2,
+        const hasCycleData = Array.isArray(row.cycles) && row.cycles.some((cycle) => (
+            cycle?.attendance_id || cycle?.punchin_location || cycle?.punchout_location || cycle?.location_trace?.length
+        ));
+        const cycles = hasCycleData ? row.cycles : [row];
+
+        cycles.forEach((cycle, index) => {
+            const inn = placeOf(cycle.punchin_location);
+            const out = placeOf(cycle.punchout_location);
+            const trace = (Array.isArray(cycle.location_trace) ? cycle.location_trace : []).map(placeOf).filter(Boolean);
+            const points = [inn, ...trace, out].filter(Boolean);
+            const path = points.reduce((coordinates, point) => {
+                const previous = coordinates.at(-1);
+                if (!previous || previous[0] !== point.lat || previous[1] !== point.lng) {
+                    coordinates.push([point.lat, point.lng]);
+                }
+                return coordinates;
+            }, []);
+
+            if (path.length < 2) return;
+
+            const moved = path.some((point) => point[0] !== path[0][0] || point[1] !== path[0][1]);
+            if (!moved) return;
+
+            const employeeId = String(row.employee_id ?? row.user_id);
+            const attendanceId = String(cycle.attendance_id ?? index);
+            const isComplete = cycle.is_complete ?? Boolean(cycle.punchout_time);
+
+            features.push({
+                id: `${TRAJECTORY_LAYER}:${employeeId}:${attendanceId}`,
+                shape: 'route',
+                title: `${row.name ?? 'Unknown'}: attendance trace`,
+                tone: 'info',
+                fields: [
+                    { label: 'Employee', value: String(row.name ?? 'Unknown') },
+                    { label: 'Punch in', value: stamp(cycle.punchin_time, inn) ?? '' },
+                    { label: 'Punch out', value: stamp(cycle.punchout_time, out) ?? (isComplete ? '' : 'Not checked out') },
+                ].filter((field) => field.value),
+                path,
+                lat: path[0][0],
+                lng: path[0][1],
+            });
         });
     }
     return features;
@@ -204,7 +235,7 @@ export function buildLayers({ rows, configs, date, timesheetHref }) {
     const waypoints = buildWaypoints(configs);
     if (waypoints.length) out.push(layer(WAYPOINT_LAYER, 'Patrol waypoints', 'signpost-split', ['point', 'circle', 'route'], waypoints, { source: 'Route waypoints and tolerance of the attendance types' }));
     const lines = buildTrajectories(rows);
-    if (lines.length) out.push(layer(TRAJECTORY_LAYER, 'Punch-in to punch-out', 'arrow-left-right', ['route'], lines, { source: 'Straight line between the two punches' }));
+    if (lines.length) out.push(layer(TRAJECTORY_LAYER, 'Attendance traces', 'arrow-left-right', ['route'], lines, { source: 'Straight segments between punch locations and recorded GPS samples' }));
     if (people.features.length) {
         out.push(layer(PEOPLE_LAYER, 'Attendance locations', 'person-badge', ['point'], people.features, { tone: 'good', unplaced: people.unplaced, href: timesheetHref ?? null }));
     }

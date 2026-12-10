@@ -56,7 +56,7 @@ const LeaveForm = ({
 
     const remainingOf = (type) => {
         const lc = leaveCounts.find((l) => l.leave_type === type.type);
-        return lc ? type.days - lc.days_used : type.days;
+        return lc ? Math.max(0, Number(lc.remaining_days ?? (type.days - lc.days_used))) : type.days;
     };
     const chosenType = leaveTypes.find((t) => t.type === leaveType);
     const remaining = chosenType ? remainingOf(chosenType) : '';

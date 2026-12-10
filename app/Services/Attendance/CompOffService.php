@@ -4,9 +4,12 @@ namespace App\Services\Attendance;
 
 use App\Models\HRM\CompOffLedger;
 use App\Models\HRM\ReplacementLeaveRequest;
+use App\Models\User;
+use App\Notifications\Attendance\ReplacementLeaveExpiringNotification;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Replacement-leave (compensatory off) ledger, in days.
@@ -68,13 +71,17 @@ class CompOffService
     }
 
     /**
-     * First-expiring-first allocation for a request of $days (1 or 0.5); null when the credit cannot cover it.
+     * First-expiring-first allocation for a request of $days (1 or 0.5), or from the chosen credit; null when it cannot cover it.
      *
      * @return list<array{credit_id: int, days: float, work_date: string}>|null
      */
-    public function allocate(string $userId, float $days, ?CarbonInterface $asOf = null, ?int $ignoreRequestId = null): ?array
+    public function allocate(string $userId, float $days, ?CarbonInterface $asOf = null, ?int $ignoreRequestId = null, ?int $creditId = null): ?array
     {
         foreach ($this->openCredits($userId, $asOf, $ignoreRequestId) as $row) {
+            // The employee may pick the credit to use (the wizard lists them); otherwise the first-expiring one is used.
+            if ($creditId !== null && (int) $row['credit']->id !== $creditId) {
+                continue;
+            }
             // A whole day needs a whole-day credit left; half a day can come from any credit with half a day left.
             if ($row['remaining'] >= $days) {
                 return [['credit_id' => $row['credit']->id, 'days' => $days, 'work_date' => $row['credit']->work_date->toDateString()]];
@@ -149,12 +156,12 @@ class CompOffService
                 } elseif ($left > 0 && $daysLeft <= $first && $daysLeft > $second && $credit->reminded_14_at === null) {
                     $field = 'reminded_14_at';
                 }
-                $user = $field ? \App\Models\User::find($credit->user_id) : null;
+                $user = $field ? User::find($credit->user_id) : null;
                 if ($field && $user) {
                     try {
-                        $user->notify(new \App\Notifications\Attendance\ReplacementLeaveExpiringNotification($left, $credit->work_date?->toDateString() ?? '', $credit->expires_at->toDateString(), $daysLeft));
+                        $user->notify(new ReplacementLeaveExpiringNotification($left, $credit->work_date?->toDateString() ?? '', $credit->expires_at->toDateString(), $daysLeft));
                     } catch (\Throwable $e) {
-                        \Illuminate\Support\Facades\Log::error('ReplacementLeaveExpiringNotification failed', ['credit' => $credit->id, 'error' => $e->getMessage()]);
+                        Log::error('ReplacementLeaveExpiringNotification failed', ['credit' => $credit->id, 'error' => $e->getMessage()]);
                     }
                     $credit->forceFill([$field => now()] + ($field === 'reminded_3_at' && $credit->reminded_14_at === null ? ['reminded_14_at' => now()] : []))->save();
                     $sent++;

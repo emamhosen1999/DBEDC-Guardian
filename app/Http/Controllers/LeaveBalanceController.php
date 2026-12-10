@@ -4,6 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\HRM\LeaveLedger;
 use App\Models\HRM\LeaveSetting;
+use App\Models\User;
+use App\Services\Access\DepartmentScope;
+use App\Services\Leave\LeaveBalanceSummaryService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -11,39 +14,43 @@ use Illuminate\Support\Facades\Auth;
 class LeaveBalanceController extends Controller
 {
     /**
-     * Per-type leave balances for a user/year, aggregated from the immutable ledger.
+     * Per-type balances use ledger transactions when tracked and legacy entitlement otherwise.
      */
     public function index(Request $request): JsonResponse
     {
         $year = (int) $request->input('year', now()->year);
-        $requestedUserId = (string) ($request->input('user_id') ?: Auth::id());
+        $requestedUserId = $this->requestedUserId($request);
 
-        // Only self, or an approver/manager, may view another user's balances.
-        if ($requestedUserId !== (string) Auth::id()
-            && ! Auth::user()->can('leaves.approve') && ! Auth::user()->can('leaves.manage')) {
-            $requestedUserId = (string) Auth::id();
-        }
-
-        $rows = LeaveLedger::query()
+        $targetUser = User::query()->find($requestedUserId);
+        $leaveTypes = LeaveSetting::query()->where('type', '!=', 'Weekend')->orderBy('type')->get();
+        $summary = $targetUser
+            ? app(LeaveBalanceSummaryService::class)
+                ->summarize(collect([$targetUser]), $leaveTypes, $year)[(string) $targetUser->getKey()] ?? null
+            : null;
+        $ledgerByType = LeaveLedger::query()
             ->where('user_id', $requestedUserId)
             ->where('period_year', $year)
             ->get();
 
-        $byType = $rows->groupBy('leave_type');
-        $types = LeaveSetting::whereIn('id', $byType->keys())->get()->keyBy('id');
-
-        $balances = $byType->map(function ($txns, $typeId) use ($types) {
+        $ledgerByType = $ledgerByType->groupBy('leave_type');
+        $balances = $leaveTypes->map(function (LeaveSetting $leaveType) use ($ledgerByType, $summary) {
+            $typeId = (int) $leaveType->id;
+            $txns = $ledgerByType->get($typeId, collect());
             $sum = fn (array $kinds) => (float) $txns->whereIn('txn_type', $kinds)->sum('amount');
-
-            $entitled = $sum(['opening']);
+            $balance = $summary['by_type'][$typeId] ?? [
+                'allocated' => 0,
+                'used' => 0,
+                'balance' => 0,
+            ];
+            $entitled = $txns->isNotEmpty() ? $sum(['opening']) : (float) ($leaveType->days ?? 0);
             $accrued = $sum(['accrual']);
             $carried = $sum(['carry_forward']);
-            $taken = -$sum(['consumption', 'consumption_reversal']); // positive = days used
-            $remaining = (float) (optional($txns->sortByDesc('id')->first())->balance_after ?? 0);
+            $taken = (float) $balance['used'];
+            $remaining = (float) $balance['balance'];
 
             return [
-                'leave_type_id' => (int) $typeId,
-                'type' => $types[$typeId]->type ?? 'Unknown',
+                'leave_type_id' => $typeId,
+                'type' => $leaveType->type,
                 'entitled' => round($entitled, 1),
                 'accrued' => round($accrued, 1),
                 'carried' => round($carried, 1),
@@ -55,7 +62,7 @@ class LeaveBalanceController extends Controller
         return response()->json([
             'year' => $year,
             'user_id' => $requestedUserId,
-            'balances' => $balances,
+            'balances' => $balances->values(),
         ]);
     }
 
@@ -65,12 +72,7 @@ class LeaveBalanceController extends Controller
     public function ledger(Request $request): JsonResponse
     {
         $year = (int) $request->input('year', now()->year);
-        $requestedUserId = (string) ($request->input('user_id') ?: Auth::id());
-
-        if ($requestedUserId !== (string) Auth::id()
-            && ! Auth::user()->can('leaves.approve') && ! Auth::user()->can('leaves.manage')) {
-            $requestedUserId = (string) Auth::id();
-        }
+        $requestedUserId = $this->requestedUserId($request);
 
         $types = LeaveSetting::pluck('type', 'id');
 
@@ -94,5 +96,19 @@ class LeaveBalanceController extends Controller
             'user_id' => $requestedUserId,
             'transactions' => $rows,
         ]);
+    }
+
+    private function requestedUserId(Request $request): string
+    {
+        $actor = Auth::user();
+        $requestedUserId = (string) ($request->input('user_id') ?: $actor->getKey());
+
+        if ($requestedUserId !== (string) $actor->getKey()
+            && (! ($actor->can('leaves.approve') || $actor->can('leaves.manage'))
+                || ! app(DepartmentScope::class)->canActOn($actor, $requestedUserId))) {
+            return (string) $actor->getKey();
+        }
+
+        return $requestedUserId;
     }
 }

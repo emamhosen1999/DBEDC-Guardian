@@ -9,6 +9,7 @@ use App\Models\RfiObjection;
 use App\Models\User;
 use App\Services\Attendance\AttendancePunchService;
 use App\Services\Attendance\AttendanceValidatorFactory;
+use App\Services\Leave\LeaveCrudService;
 use Carbon\Carbon;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
@@ -672,12 +673,10 @@ class DataSyncService
             ];
         }
 
-        $userColumn = $this->resolveLeavesUserColumn();
-
-        if (! $userColumn) {
+        if (! Schema::hasColumn('leaves', 'user_id')) {
             return [
                 'status' => 'failed',
-                'message' => 'Leave schema is misconfigured.',
+                'message' => 'Leave schema migration is required before mobile leave requests can be submitted.',
             ];
         }
 
@@ -696,15 +695,6 @@ class DataSyncService
         }
 
         $validated = $validator->validated();
-        $leaveType = LeaveSetting::query()->find((int) $validated['leave_type_id']);
-
-        if (! $leaveType) {
-            return [
-                'status' => 'failed',
-                'message' => 'Invalid leave type selected.',
-            ];
-        }
-
         $fromDate = Carbon::parse((string) $validated['from_date'])->startOfDay();
         $toDate = Carbon::parse((string) $validated['to_date'])->startOfDay();
 
@@ -715,65 +705,34 @@ class DataSyncService
             ];
         }
 
-        if ($this->hasOverlappingLeave($userColumn, (string) $user->id, $fromDate, $toDate)) {
+        try {
+            $leave = app(LeaveCrudService::class)->createLeave([
+                'user_id' => (string) $user->id,
+                'leaveType' => LeaveSetting::query()->findOrFail((int) $validated['leave_type_id'])->type,
+                'fromDate' => $fromDate->toDateString(),
+                'toDate' => $toDate->toDateString(),
+                'daysCount' => 0,
+                'leaveReason' => (string) $validated['reason'],
+                'attachmentActor' => (string) $user->id,
+            ]);
+        } catch (\RuntimeException $exception) {
             return [
                 'status' => 'failed',
-                'message' => 'Leave dates overlap with an existing leave request.',
+                'message' => $exception->getMessage(),
             ];
         }
-
-        if ($this->hasOverlappingHoliday($fromDate, $toDate)) {
-            return [
-                'status' => 'failed',
-                'message' => 'Selected dates overlap with a holiday.',
-            ];
-        }
-
-        $requiresApproval = (bool) ($leaveType->requires_approval ?? true);
-        $autoApprove = (bool) ($leaveType->auto_approve ?? false);
-        // Canonical status set {pending, approved, rejected, cancelled} (Phase 2).
-        $status = (! $requiresApproval || $autoApprove) ? 'approved' : 'pending';
-
-        $insertPayload = [
-            'leave_type' => (int) $leaveType->id,
-            'from_date' => $fromDate->toDateString(),
-            'to_date' => $toDate->toDateString(),
-            'no_of_days' => $fromDate->diffInDays($toDate) + 1,
-            'reason' => (string) $validated['reason'],
-            'status' => $status,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ];
-
-        $insertPayload[$userColumn] = (string) $user->id;
-
-        if ($userColumn === 'user_id' && Schema::hasColumn('leaves', 'user')) {
-            $insertPayload['user'] = (string) $user->id;
-        }
-
-        if ($userColumn === 'user' && Schema::hasColumn('leaves', 'user_id')) {
-            $insertPayload['user_id'] = (string) $user->id;
-        }
-
-        if (Schema::hasColumn('leaves', 'submitted_at')) {
-            $insertPayload['submitted_at'] = now();
-        }
-
-        if ($status === 'approved' && Schema::hasColumn('leaves', 'approved_at')) {
-            $insertPayload['approved_at'] = now();
-        }
-
-        $leaveId = (int) DB::table('leaves')->insertGetId($insertPayload);
 
         $createdLeave = $this->baseLeavesQuery($user)
-            ->where('leaves.id', $leaveId)
+            ->where('leaves.id', $leave->id)
             ->first();
 
         return [
             'status' => 'applied',
-            'message' => 'Leave request submitted successfully.',
+            'message' => strtolower((string) $leave->status) === 'approved'
+                ? 'Leave request approved automatically.'
+                : 'Leave request submitted successfully.',
             'data' => [
-                'leave_id' => $leaveId,
+                'leave_id' => (int) $leave->id,
                 'record' => $createdLeave ? $this->transformLeaveRecord($createdLeave) : null,
             ],
         ];
@@ -797,55 +756,33 @@ class DataSyncService
             ];
         }
 
-        $userColumn = $this->resolveLeavesUserColumn();
-
-        if (! $userColumn) {
+        if (! Schema::hasColumn('leaves', 'user_id')) {
             return [
                 'status' => 'failed',
-                'message' => 'Leave schema is misconfigured.',
+                'message' => 'Leave schema migration is required before mobile leave requests can be cancelled.',
             ];
         }
 
-        $leave = DB::table('leaves')->where('id', $leaveId)->first();
-
-        if (! $leave) {
+        try {
+            $leave = app(LeaveCrudService::class)->cancelLeave($leaveId, $user, 'Cancelled from mobile sync');
+        } catch (\RuntimeException $exception) {
             return [
                 'status' => 'failed',
-                'message' => 'Leave request not found.',
+                'message' => $exception->getMessage(),
             ];
         }
 
-        $ownerId = (string) ($leave->{$userColumn} ?? '');
-
-        if ($ownerId !== (string) $user->id) {
-            return [
-                'status' => 'failed',
-                'message' => 'You are not authorized to cancel this leave request.',
-            ];
-        }
-
-        $status = strtolower((string) ($leave->status ?? ''));
-
-        if (in_array($status, ['approved', 'declined', 'rejected'], true)) {
-            return [
-                'status' => 'failed',
-                'message' => 'This leave request can no longer be cancelled.',
-            ];
-        }
-
-        DB::table('leaves')->where('id', $leaveId)->delete();
-
-        // Hard deletes leave no trace for an already-synced device to act on, so
-        // emit a tombstone the pull can return. Without this the cancelled leave
-        // lives forever in the client's local store.
-        $this->recordTombstone((string) $user->id, 'leaves', $leaveId);
+        $updatedLeave = $this->baseLeavesQuery($user)
+            ->where('leaves.id', $leave->id)
+            ->first();
 
         return [
             'status' => 'applied',
             'message' => 'Leave request cancelled successfully.',
             'data' => [
-                'leave_id' => $leaveId,
+                'leave_id' => (int) $leave->id,
                 'cancelled' => true,
+                'record' => $updatedLeave ? $this->transformLeaveRecord($updatedLeave) : null,
             ],
         ];
     }
@@ -1350,39 +1287,6 @@ class DataSyncService
         return $query;
     }
 
-    private function hasOverlappingLeave(string $userColumn, string $userId, Carbon $fromDate, Carbon $toDate): bool
-    {
-        return DB::table('leaves')
-            ->where($userColumn, $userId)
-            ->where(function ($query) use ($fromDate, $toDate) {
-                $query->whereBetween('from_date', [$fromDate->toDateString(), $toDate->toDateString()])
-                    ->orWhereBetween('to_date', [$fromDate->toDateString(), $toDate->toDateString()])
-                    ->orWhere(function ($nestedQuery) use ($fromDate, $toDate) {
-                        $nestedQuery->whereDate('from_date', '<=', $fromDate->toDateString())
-                            ->whereDate('to_date', '>=', $toDate->toDateString());
-                    });
-            })
-            ->exists();
-    }
-
-    private function hasOverlappingHoliday(Carbon $fromDate, Carbon $toDate): bool
-    {
-        if (! Schema::hasTable('holidays')) {
-            return false;
-        }
-
-        return DB::table('holidays')
-            ->where(function ($query) use ($fromDate, $toDate) {
-                $query->whereBetween('from_date', [$fromDate->toDateString(), $toDate->toDateString()])
-                    ->orWhereBetween('to_date', [$fromDate->toDateString(), $toDate->toDateString()])
-                    ->orWhere(function ($nestedQuery) use ($fromDate, $toDate) {
-                        $nestedQuery->whereDate('from_date', '<=', $fromDate->toDateString())
-                            ->whereDate('to_date', '>=', $toDate->toDateString());
-                    });
-            })
-            ->exists();
-    }
-
     private function resolveLeavesUserColumn(): ?string
     {
         if (Schema::hasColumn('leaves', 'user_id')) {
@@ -1394,24 +1298,6 @@ class DataSyncService
         }
 
         return null;
-    }
-
-    /**
-     * Append a deletion tombstone so a pull can tell already-synced devices to
-     * evict a row that no longer exists (or is no longer visible) to the user.
-     */
-    private function recordTombstone(string $userId, string $module, int $entityId): void
-    {
-        if (! Schema::hasTable('sync_tombstones')) {
-            return;
-        }
-
-        DB::table('sync_tombstones')->insert([
-            'user_id' => $userId,
-            'module' => $module,
-            'entity_id' => $entityId,
-            'created_at' => now(),
-        ]);
     }
 
     // ──────────────────────────────────────────────
@@ -1623,7 +1509,7 @@ class DataSyncService
             'leave_type_name' => $leave->leave_type_name,
             'from_date' => $this->normalizeDate($leave->from_date),
             'to_date' => $this->normalizeDate($leave->to_date),
-            'no_of_days' => (int) ($leave->no_of_days ?? 0),
+            'no_of_days' => $this->normalizeLeaveDays($leave->no_of_days ?? 0),
             'reason' => $leave->reason,
             'status' => $leave->status,
             'created_at' => $this->normalizeDateTime($leave->created_at),
@@ -1684,5 +1570,12 @@ class DataSyncService
         }
 
         return null;
+    }
+
+    private function normalizeLeaveDays(int|float|string|null $days): int|float
+    {
+        $normalized = round((float) ($days ?? 0), 1);
+
+        return floor($normalized) === $normalized ? (int) $normalized : $normalized;
     }
 }

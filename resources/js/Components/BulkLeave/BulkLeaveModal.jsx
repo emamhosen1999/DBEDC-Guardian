@@ -168,6 +168,10 @@ export default function BulkLeaveModal({
         if (userLeaveTypes.length > 0) return userLeaveTypes.map(type => ({ leave_type: type.type, days_used: type.used, total_days: type.days, remaining_days: type.remaining }));
         return leavesData?.leaveCountsByUser?.[selectedUserId] || [];
     }, [userLeaveTypes, leavesData, selectedUserId]);
+    const remainingFor = useCallback((type) => {
+        const leaveCount = leaveCounts?.find((item) => item.leave_type === type.type);
+        return Math.max(0, Number(leaveCount?.remaining_days ?? type.remaining ?? (leaveCount ? type.days - leaveCount.days_used : type.days)));
+    }, [leaveCounts]);
 
     const fetchUserLeaveTypes = useCallback(async (userId) => {
         if (!userId) return;
@@ -204,13 +208,11 @@ export default function BulkLeaveModal({
     useEffect(() => {
         if (leaveTypes.length > 0 && !selectedLeaveType && open && selectedUserId) {
             const availableLeaveType = leaveTypes.find(lt => {
-                if (userLeaveTypes.length > 0) return lt.remaining > 0;
-                const leaveCount = leaveCounts?.find(lc => lc.leave_type === lt.type);
-                return (leaveCount ? (lt.days - leaveCount.days_used) : lt.days) > 0;
+                return remainingFor(lt) > 0;
             });
             if (availableLeaveType) setSelectedLeaveType(availableLeaveType.type);
         }
-    }, [leaveTypes, leaveCounts, userLeaveTypes, selectedLeaveType, open, selectedUserId]);
+    }, [leaveTypes, leaveCounts, remainingFor, selectedLeaveType, open, selectedUserId]);
 
     const handleValidate = useCallback(async () => {
         if (selectedDates.length === 0) return showToast.error('Please select at least one date');
@@ -331,10 +333,7 @@ export default function BulkLeaveModal({
                                                     <Select.Trigger style={{ width: '100%' }} placeholder={loadingLeaveTypes ? "Loading..." : "Select Leave Type"} />
                                                     <Select.Content>
                                                         {!loadingLeaveTypes && leaveTypes.map((type) => {
-                                                            const remaining = userLeaveTypes.length > 0 ? type.remaining : (() => {
-                                                                const lc = leaveCounts?.find(lc => lc.leave_type === type.type);
-                                                                return lc ? (type.days - lc.days_used) : type.days;
-                                                            })();
+                                                            const remaining = remainingFor(type);
                                                             return (
                                                                 <Select.Item key={type.type} value={type.type} disabled={remaining <= 0}>
                                                                     {type.type} ({remaining} remaining)

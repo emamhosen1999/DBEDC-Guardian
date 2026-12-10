@@ -270,6 +270,7 @@ Route::prefix('v1')->middleware(['auth:sanctum', SlideTokenExpiration::class, Ap
     Route::get('/attendance/monthly-summary', [MobileAttendanceController::class, 'monthlySummary'])->name('api.v1.attendance.monthly-summary');
     Route::get('/attendance/history', [MobileAttendanceController::class, 'history'])->name('api.v1.attendance.history');
     Route::post('/attendance/punch', [MobileAttendanceController::class, 'punch'])->middleware('throttle:20,1')->name('api.v1.attendance.punch');
+    Route::post('/attendance/location-points', [MobileAttendanceController::class, 'storeLocationPoints'])->middleware('throttle:20,1')->name('api.v1.attendance.location-points.store');
     Route::get('/attendance/my-roster', [MobileAttendanceRequestController::class, 'myRoster'])->name('api.v1.attendance.my-roster');
     Route::get('/attendance/roster', [RosterController::class, 'index'])->name('api.v1.attendance.roster');
     Route::get('/attendance/shifts', [RosterController::class, 'shifts'])->name('api.v1.attendance.shifts');
@@ -284,6 +285,7 @@ Route::prefix('v1')->middleware(['auth:sanctum', SlideTokenExpiration::class, Ap
     Route::get('/attendance/overtime/check', [MobileAttendanceRequestController::class, 'overtimeCheck'])->name('api.v1.attendance.overtime.check');
     Route::get('/attendance/overtime/unclaimed', [MobileAttendanceRequestController::class, 'unclaimedOvertime'])->name('api.v1.attendance.overtime.unclaimed');
     Route::post('/attendance/replacement', [ReplacementLeaveController::class, 'store'])->name('api.v1.attendance.replacement.store');
+    Route::get('/attendance/replacement/check', [ReplacementLeaveController::class, 'check'])->name('api.v1.attendance.replacement.check');
     Route::get('/attendance/replacement/mine', [ReplacementLeaveController::class, 'mine'])->name('api.v1.attendance.replacement.mine');
     Route::get('/attendance/replacement/pending', [ReplacementLeaveController::class, 'pending'])->name('api.v1.attendance.replacement.pending');
     Route::post('/attendance/replacement/{id}/approve', [ReplacementLeaveController::class, 'approve'])->name('api.v1.attendance.replacement.approve');

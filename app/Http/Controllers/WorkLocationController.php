@@ -160,7 +160,12 @@ class WorkLocationController extends Controller
             ->unique()
             ->values();
 
-        $location->attendanceTypes()->sync($ids->all());
+        $intervals = $request->input('attendance_type_tracking_intervals', []);
+        $syncData = $ids->mapWithKeys(fn (int $id) => [
+            $id => ['tracking_interval_minutes' => (int) ($intervals[$id] ?? 30)],
+        ])->all();
+
+        $location->attendanceTypes()->sync($syncData);
         // Keep legacy single FK pointing at the first method (or null) for back-compat.
         $location->forceFill(['attendance_type_id' => $ids->first()])->save();
 
@@ -199,6 +204,8 @@ class WorkLocationController extends Controller
             'attendance_type_id' => ['nullable', 'exists:attendance_types,id'],
             'attendance_type_ids' => ['nullable', 'array'],
             'attendance_type_ids.*' => ['integer', 'exists:attendance_types,id'],
+            'attendance_type_tracking_intervals' => ['nullable', 'array'],
+            'attendance_type_tracking_intervals.*' => ['required', 'integer', 'min:1', 'max:1440'],
             'biometric_device_ids' => ['nullable', 'array'],
             'biometric_device_ids.*' => ['integer', 'exists:biometric_devices,id'],
         ], [
@@ -210,7 +217,7 @@ class WorkLocationController extends Controller
         $validated['is_active'] = $request->has('is_active') ? $request->boolean('is_active') : true;
 
         // Not columns — handled separately via pivots in syncAttendanceTypes().
-        unset($validated['attendance_type_ids'], $validated['biometric_device_ids']);
+        unset($validated['attendance_type_ids'], $validated['attendance_type_tracking_intervals'], $validated['biometric_device_ids']);
 
         return $validated;
     }

@@ -80,4 +80,19 @@ class LeaveDayCalculatorTest extends TestCase
 
         $this->assertSame(0.0, $days);
     }
+
+    /** @test */
+    public function it_splits_working_days_by_calendar_month_for_analytics(): void
+    {
+        $user = User::factory()->create();
+        $this->bindResolver(offDates: ['2026-03-01']);
+
+        $daysByMonth = app(LeaveDayCalculator::class)->computeByMonth(
+            (string) $user->id,
+            Carbon::parse('2026-02-28'),
+            Carbon::parse('2026-03-02')
+        );
+
+        $this->assertSame([2 => 1.0, 3 => 1.0], $daysByMonth);
+    }
 }

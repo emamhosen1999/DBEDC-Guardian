@@ -9,8 +9,10 @@ use App\Http\Requests\Api\V1\AttendanceMonthlySummaryRequest;
 use App\Http\Requests\Api\V1\PunchAttendanceRequest;
 use App\Http\Responses\ApiResponse;
 use App\Models\HRM\Attendance;
+use App\Models\HRM\AttendanceLocationPoint;
 use App\Models\HRM\AttendanceType;
 use App\Models\User;
+use App\Models\WorkLocation;
 use App\Repositories\AttendanceRepository;
 use App\Services\Access\DepartmentScope;
 use App\Services\Access\SelfAdministration;
@@ -20,6 +22,7 @@ use App\Services\Attendance\AttendanceQueryService;
 use App\Services\Attendance\AttendanceValidatorFactory;
 use App\Services\Attendance\Contracts\ScheduleResolver;
 use App\Services\Attendance\HolidayService;
+use App\Services\Attendance\OvertimeTotals;
 use App\Services\Attendance\UpcomingShiftService;
 use App\Services\Realtime\RealtimeSignal;
 use App\Support\Attendance\AttendanceSymbol;
@@ -63,6 +66,9 @@ class AttendanceController extends Controller
 
         try {
             $todayData = $this->attendanceQueryService->getTodayAttendance($currentUser->employee_id ?? $currentUser->getKey());
+            $trackingConfig = $this->locationTrackingConfig($currentUser);
+            $todayData['location_tracking_enabled'] = $trackingConfig['enabled'];
+            $todayData['location_tracking_interval_minutes'] = $trackingConfig['interval_minutes'];
 
             return $this->successResponse($todayData);
         } catch (\Throwable $exception) {
@@ -70,6 +76,38 @@ class AttendanceController extends Controller
 
             return $this->errorResponse('An error occurred while retrieving attendance data.', 'INTERNAL_SERVER_ERROR', 500);
         }
+    }
+
+    /**
+     * Resolve location tracking from the employee's effective methods and the
+     * interval configured on each matching work-location attendance type.
+     *
+     * @return array{enabled: bool, interval_minutes: int}
+     */
+    private function locationTrackingConfig(User $user): array
+    {
+        $trackingTypes = $user->resolvedAttendanceTypes()
+            ->filter(fn (AttendanceType $type) => $type->requiresLocation());
+
+        if ($trackingTypes->isEmpty()) {
+            return ['enabled' => false, 'interval_minutes' => 30];
+        }
+
+        $locationTypes = $user->work_location_id
+            ? WorkLocation::query()->with('attendanceTypes')->find($user->work_location_id)?->attendanceTypes ?? collect()
+            : collect();
+
+        $intervals = $trackingTypes->map(function (AttendanceType $type) use ($locationTypes): int {
+            $locationType = $locationTypes->firstWhere('id', $type->getKey());
+            $intervalMinutes = (int) ($locationType?->pivot?->tracking_interval_minutes ?? 30);
+
+            return min(1440, max(1, $intervalMinutes));
+        });
+
+        return [
+            'enabled' => true,
+            'interval_minutes' => (int) $intervals->min(),
+        ];
     }
 
     public function history(AttendanceHistoryRequest $request): JsonResponse
@@ -812,7 +850,7 @@ class AttendanceController extends Controller
 
             $attendances = Attendance::query()
                 ->whereIn('user_id', $teamMemberIds)
-                ->with(['user.designation', 'user.attendanceType', 'user.workLocation.attendanceType', 'media'])
+                ->with(['user.designation', 'user.attendanceType', 'user.workLocation.attendanceType', 'media', 'locationPoints'])
                 ->where(fn ($q) => $q->whereNotNull('punchin')->orWhere('symbol', AttendanceSymbol::PRESENT))
                 ->whereDate('date', $selectedDate)
                 ->orderBy('user_id')
@@ -827,15 +865,20 @@ class AttendanceController extends Controller
                 $baseSlug = $attendanceType ? preg_replace('/_\d+$/', '', (string) $attendanceType->slug) : null;
                 $requiresPhoto = in_array($baseSlug, ['geo_polygon', 'route_waypoint'], true);
 
-                $cycles = $userPunches->map(function (Attendance $attendance) use ($requiresPhoto) {
+                $cycles = $userPunches->map(function (Attendance $attendance) {
                     return [
                         'attendance_id' => $attendance->id,
                         'punchin_location' => $attendance->punchin_location_array,
                         'punchout_location' => $attendance->punchout_location_array,
+                        'location_trace' => $attendance->locationPoints->map(fn ($point) => [
+                            'lat' => (float) $point->latitude,
+                            'lng' => (float) $point->longitude,
+                            'captured_at' => $point->captured_at?->toIso8601String(),
+                        ])->values()->all(),
                         'punchin_time' => $attendance->punchin,
                         'punchout_time' => $attendance->punchout,
-                        'punchin_photo_url' => $requiresPhoto ? $attendance->punchin_photo_url : null,
-                        'punchout_photo_url' => $requiresPhoto ? $attendance->punchout_photo_url : null,
+                        'punchin_photo_url' => $attendance->punchin_photo_url,
+                        'punchout_photo_url' => $attendance->punchout_photo_url,
                         'is_complete' => ! is_null($attendance->punchout),
                     ];
                 })->values();
@@ -1047,6 +1090,8 @@ class AttendanceController extends Controller
                 ? round($totalHours / $presentDays, 1)
                 : 0.0;
             $overtimeHours = round($totalOvertimeMinutes / 60, 1);
+            // Approved overtime of the month (hourly claims in hours, day claims in days): what the Overtime tile shows.
+            $approvedOt = app(OvertimeTotals::class)->forEmployee((string) $currentUser->employee_id, $rangeStart, $rangeEnd);
 
             return response()->json([
                 'success' => true,
@@ -1060,7 +1105,13 @@ class AttendanceController extends Controller
                         'late_arrivals' => (int) $lateArrivals,
                         'total_hours' => $totalHours,
                         'average_daily_hours' => $averageDailyHours,
+                        // Time punched beyond 8 h a day (unchanged, older app builds show it); the approved figures follow.
                         'overtime_hours' => $overtimeHours,
+                        'approved_overtime_minutes' => $approvedOt['minutes'],
+                        'approved_overtime_hours' => round($approvedOt['minutes'] / 60, 1),
+                        'approved_overtime_days' => round($approvedOt['days'], 1),
+                        'approved_overtime_days_paid' => round($approvedOt['days_paid'], 1),
+                        'approved_overtime_days_replacement' => round($approvedOt['days_replacement'], 1),
                     ],
                 ],
             ]);
@@ -1112,6 +1163,80 @@ class AttendanceController extends Controller
         app(RealtimeSignal::class)->touch('attendance', now()->format('Y-m-d'), $user->employee_id ?? $user->getKey(), 'punch');
 
         return response()->json(array_merge(['success' => true], $result));
+    }
+
+    public function storeLocationPoints(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! $user->can('attendance.own.punch')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You do not have permission to submit attendance location updates.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'attendance_id' => ['required', 'integer'],
+            'points' => ['required', 'array', 'min:1', 'max:100'],
+            'points.*.lat' => ['required', 'numeric', 'between:-90,90'],
+            'points.*.lng' => ['required', 'numeric', 'between:-180,180'],
+            'points.*.timestamp' => ['required', 'date'],
+            'points.*.accuracy' => ['nullable', 'numeric', 'min:0', 'max:100000'],
+        ]);
+
+        $attendance = Attendance::query()
+            ->whereKey($validated['attendance_id'])
+            ->where('user_id', $user->getKey())
+            ->first();
+
+        if (! $attendance || ! $attendance->punchin) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The active attendance period could not be found.',
+            ], 404);
+        }
+
+        $punchOut = $attendance->punchout;
+        $now = now();
+        $latestAllowedTime = $punchOut ?? $now->copy()->addMinutes(2);
+
+        $rows = collect($validated['points'])
+            ->map(function (array $point) use ($attendance, $latestAllowedTime, $now): ?array {
+                $capturedAt = Carbon::parse($point['timestamp'])->setTimezone(config('app.timezone'));
+
+                if ($capturedAt->lt($attendance->punchin) || $capturedAt->gt($latestAllowedTime) || $capturedAt->gt($now->copy()->addMinutes(2))) {
+                    return null;
+                }
+
+                return [
+                    'attendance_id' => $attendance->getKey(),
+                    'captured_at' => $capturedAt->format('Y-m-d H:i:s.v'),
+                    'latitude' => $point['lat'],
+                    'longitude' => $point['lng'],
+                    'accuracy' => $point['accuracy'] ?? null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            })
+            ->filter()
+            ->unique(fn (array $point) => $point['captured_at'])
+            ->values()
+            ->all();
+
+        if ($rows !== []) {
+            AttendanceLocationPoint::query()->upsert(
+                $rows,
+                ['attendance_id', 'captured_at'],
+                ['latitude', 'longitude', 'accuracy', 'updated_at'],
+            );
+        }
+
+        return response()->json([
+            'success' => true,
+            'accepted_count' => count($rows),
+            'tracking_active' => $attendance->punchout === null,
+        ]);
     }
 
     /**

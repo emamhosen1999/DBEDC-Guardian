@@ -43,6 +43,28 @@ class ReplacementLeaveService
      */
     public function request(string $userId, array $data): ReplacementLeaveRequest
     {
+        [$date, $days, $allocations] = $this->check($userId, $data);
+
+        // The application image is required and must be clear.
+        $staged = $this->attachments->resolve((array) ($data['attachment_tokens'] ?? []), $userId);
+        if ($staged->isEmpty()) {
+            throw new AttachmentRejected(__('attachments.errors.required'), 'required');
+        }
+
+        return $this->create($userId, $date, $days, $data, $allocations, $staged);
+    }
+
+    /**
+     * Every rule of a replacement request except the document, without saving anything: the wizard checks the date and the
+     * credit as the employee picks them. Returns [date, days, allocations].
+     *
+     * @param  array{date: string, days: float|string, credit_id?: ?int}  $data
+     * @return array{0: Carbon, 1: float, 2: list<array{credit_id: int, days: float, work_date: string}>}
+     *
+     * @throws ValidationException
+     */
+    public function check(string $userId, array $data): array
+    {
         $date = Carbon::parse($data['date'])->startOfDay();
         $days = (float) $data['days'];
         if (! in_array($days, [0.5, 1.0], true)) {
@@ -67,18 +89,24 @@ class ReplacementLeaveService
         }
 
         // A half-day credit can only be used as a half day: a whole day needs whole-day credit.
-        $allocations = $this->compOff->allocate($userId, $days, $date);
+        $creditId = ! empty($data['credit_id']) ? (int) $data['credit_id'] : null;
+        $allocations = $this->compOff->allocate($userId, $days, $date, null, $creditId);
         if ($allocations === null) {
-            $halfOnly = $days === 1.0 && $this->compOff->available($userId, $date) > 0;
-            throw ValidationException::withMessages(['days' => [$halfOnly ? __('overtime.replacement.half_day_only') : __('overtime.replacement.no_credit')]]);
+            $open = $this->compOff->openCredits($userId, $date);
+            $chosen = $creditId !== null ? $open->first(fn ($row) => (int) $row['credit']->id === $creditId) : null;
+            $message = match (true) {
+                $creditId !== null && $chosen === null => __('overtime.replacement.credit_unavailable'),
+                $days === 1.0 && ($chosen !== null || $this->compOff->available($userId, $date) > 0) => __('overtime.replacement.half_day_only'),
+                default => __('overtime.replacement.no_credit'),
+            };
+            throw ValidationException::withMessages([$creditId !== null && $chosen === null ? 'credit_id' : 'days' => [$message]]);
         }
 
-        // The application image is required and must be clear.
-        $staged = $this->attachments->resolve((array) ($data['attachment_tokens'] ?? []), $userId);
-        if ($staged->isEmpty()) {
-            throw new AttachmentRejected(__('attachments.errors.required'), 'required');
-        }
+        return [$date, $days, $allocations];
+    }
 
+    private function create(string $userId, Carbon $date, float $days, array $data, array $allocations, $staged): ReplacementLeaveRequest
+    {
         $request = DB::transaction(function () use ($userId, $date, $days, $data, $allocations, $staged) {
             $r = ReplacementLeaveRequest::create([
                 'user_id' => $userId, 'replacement_date' => $date->toDateString(), 'days' => $days,

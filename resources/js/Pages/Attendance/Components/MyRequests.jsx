@@ -16,8 +16,16 @@ import AttachmentViewer from '@/Components/Attachments/AttachmentViewer';
 const STATUS_TONE = { pending: 'warning', approved: 'success', rejected: 'danger', cancelled: 'secondary' };
 const toneOf = (status) => STATUS_TONE[status] ?? 'secondary';
 const COMP = { payment: 'overtime pay', replacement: 'replacement leave' };
-const TYPE = { rest_day: 'Rest day', holiday: 'Holiday' };
+const TYPE = { rest_day: 'Rest day', holiday: 'Holiday', working_day: 'Working day' };
 const days = (d) => `${d} day${d === 1 ? '' : 's'}`;
+const hourlyDuration = (request) => {
+    const minutes = Number(request.status === 'approved'
+        ? request.payable_minutes ?? request.requested_minutes
+        : request.requested_minutes ?? request.payable_minutes ?? request.claimed_minutes) || 0;
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    return hours && remainder ? `${hours}h ${remainder}m` : hours ? `${hours}h` : `${remainder}m`;
+};
 
 function swapStatus(s) {
     if (s.counterparty_status === 'pending') return { text: 'Awaiting coworker', tone: 'warning' };
@@ -91,8 +99,12 @@ export default function MyRequests() {
             loading: otQ.isLoading, empty: 'No overtime requests yet.',
             rows: ots.map((r) => ({
                 key: r.id, title: dayjs(r.date).format('DD MMM YYYY'),
-                // Minute-based requests are read-only history ("legacy (hours)"); new claims are whole / half days.
-                sub: r.legacy ? `${r.requested_minutes} min requested` : `${TYPE[r.claim_type] ?? 'Day'} · ${days(r.day_credit)} as ${COMP[r.compensation] ?? '—'}${r.end_time_declared ? ' · end time declared by you' : ''}`,
+                // Legacy requests and hourly working-day claims are presented in minutes, not as zero-credit days.
+                sub: r.legacy
+                    ? `${r.requested_minutes} min requested`
+                    : r.claim_kind === 'hourly' || r.claim_type === 'working_day'
+                        ? `${hourlyDuration(r)} hourly overtime ${r.status === 'approved' ? 'approved' : 'requested'}`
+                        : `${TYPE[r.claim_type] ?? 'Day'} · ${days(r.day_credit)} as ${COMP[r.compensation] ?? '—'}${r.end_time_declared ? ' · end time declared by you' : ''}`,
                 flag: r.legacy ? 'legacy (hours)' : null,
                 status: r.attachments?.returned_for_reupload ? 'returned' : r.status, tone: r.attachments?.returned_for_reupload ? 'warning' : toneOf(r.status),
                 ...attach('overtime')(r),

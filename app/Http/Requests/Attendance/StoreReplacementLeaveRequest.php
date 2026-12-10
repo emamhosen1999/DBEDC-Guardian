@@ -17,6 +17,7 @@ class StoreReplacementLeaveRequest extends FormRequest
         return [
             'date' => ['required', 'date'],
             'days' => ['required', 'in:0.5,1'],
+            'credit_id' => ['nullable', 'integer'],
             'reason' => ['nullable', 'string', 'max:500'],
             'attachment_tokens' => ['required', 'array', 'min:1', 'max:'.config('attachments.limits.max_files')],
             'attachment_tokens.*' => ['string'],

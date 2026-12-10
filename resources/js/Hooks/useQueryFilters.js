@@ -18,9 +18,34 @@ import { hasActiveFilters, resolveFromUrl, withQuery } from '@/utils/queryParams
  */
 const lastQueryByPage = new Map();
 
+/**
+ * The URL most recently asked for by ANY hook on the page, while the page has not reached it yet.
+ *
+ * A page can mount several hooks that write the same query string (every Attendance tab stays mounted, each with
+ * its own prefixed filters). Inertia applies a visit asynchronously, so a sibling hook committing before that visit
+ * lands would rebuild the URL from the values it last saw and silently drop the first change (production
+ * 2026-10-17: the Approvals sub-tabs would not switch). Every commit therefore builds on this pending URL while the
+ * page is still where it was when the pending commit was made; once the page reaches it, or moves anywhere else
+ * (Back/Forward, another visit), it no longer applies.
+ *
+ * { url: the requested URL, from: the page URL at that moment, path: its path }
+ */
+let pending = null;
+
+/** The pending URL when it still stands in for the page at `pageUrl` on `path`, else null. */
+function pendingFor(pageUrl, path) {
+    if (!pending) return null;
+    if (String(pageUrl) === pending.url || String(pageUrl) !== pending.from) {
+        pending = null; // reached, or superseded by a later navigation
+        return null;
+    }
+    return pending.path === path ? pending : null;
+}
+
 /** Test seam. */
 export function __clearLastQueries() {
     lastQueryByPage.clear();
+    pending = null;
 }
 
 /**
@@ -92,7 +117,16 @@ export function useQueryFilters({
     // Defaults are treated as a constant shape. Holding them in a ref keeps every
     // callback below stable even when a page passes an inline object literal.
     const defaultsRef = useRef(defaults);
-    const [values, valuesKey] = useUrlValues(url, defaultsRef.current);
+    const [urlValues, valuesKey] = useUrlValues(url, defaultsRef.current);
+
+    // Client mode shows a committed change at once, before Inertia's visit lands (a tab switches on the click, not
+    // after the history write). It only stands while the page is still at the URL it was committed from: once the URL
+    // moves (the visit lands, Back/Forward, another visit) the URL is the truth again.
+    const optimisticRef = useRef(null);
+    const [, rerender] = useState(0);
+    // Dropped for good the moment the URL moves, so Back to the old URL can never bring it back.
+    if (optimisticRef.current && optimisticRef.current.from !== String(url)) optimisticRef.current = null;
+    const values = mode === 'client' && optimisticRef.current ? optimisticRef.current.values : urlValues;
 
     const valuesRef = useRef(values);
     valuesRef.current = values;
@@ -147,6 +181,8 @@ export function useQueryFilters({
     // a change, so no redundant requests are issued.
     const currentUrlRef = useRef('');
     currentUrlRef.current = withQuery(basePath, values, defaultsRef.current);
+    const pageUrlRef = useRef(url);
+    pageUrlRef.current = url;
 
     /* ── sticky restore: reopening a page bare brings back its last query ── */
 
@@ -191,9 +227,13 @@ export function useQueryFilters({
      */
     const commit = useCallback(
         (changes, { resetPage = true, replace = true, replaceAll = false } = {}) => {
+            // Build on the latest URL any hook asked for (a sibling's commit may not have landed yet), else on ours.
+            const pageUrl = String(pageUrlRef.current);
+            const waiting = pendingFor(pageUrl, basePath);
+            const base = waiting ? resolveFromUrl(waiting.url, defaultsRef.current) : valuesRef.current;
             const merged = replaceAll
                 ? { ...defaultsRef.current, ...changes }
-                : { ...valuesRef.current, ...changes };
+                : { ...base, ...changes };
 
             // Only a hook that owns pagination resets it — a page-level hook that
             // just tracks `tab` must not write `page=1` into a sibling's URL.
@@ -212,8 +252,11 @@ export function useQueryFilters({
             // undo it. Build on what we just asked for instead.
             valuesRef.current = merged;
             currentUrlRef.current = target;
+            pending = { url: target, from: pageUrl, path: basePath };
 
             if (mode === 'client') {
+                optimisticRef.current = { from: pageUrl, values: resolveFromUrl(target, defaultsRef.current) };
+                rerender((n) => n + 1);
                 // Client-side visit: updates the URL and history, no server request.
                 router[replace ? 'replace' : 'push']({
                     url: target,

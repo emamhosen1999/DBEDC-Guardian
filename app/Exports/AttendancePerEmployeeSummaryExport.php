@@ -23,7 +23,7 @@ class AttendancePerEmployeeSummaryExport
 
     public const LEFT = [1, 3];
 
-    public const CAVEAT = 'Half-day leaves are split (0.5): a half-day counts as 0.5 leave + 0.5 present/absent. Paid Leave vs LWP per the leave type. OT days are approved claims paid as overtime; Replacement earned/used are days by work/replacement date, expiring = open days ending within 14 days of the period end.';
+    public const CAVEAT = 'Half-day leaves are split (0.5): a half-day counts as 0.5 leave + 0.5 present/absent. Paid Leave vs LWP per the leave type. OT Hours are approved hourly claims (work beyond the shift end on a working day); OT days are approved day claims paid as overtime; Replacement earned/used are days by work/replacement date, expiring = open days ending within 14 days of the period end.';
 
     /** @return list<list<scalar|null>> the data rows then the TOTAL row */
     public static function rows(array $summary): array

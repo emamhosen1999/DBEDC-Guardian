@@ -268,9 +268,39 @@ export const MapLivingMarkers = React.memo(({
                 cycles.forEach((cycle, cycleIdx) => {
                     const inLoc = parseLocation(cycle.punchin_location);
                     const outLoc = parseLocation(cycle.punchout_location);
+                    const tracePoints = (Array.isArray(cycle.location_trace) ? cycle.location_trace : [])
+                        .map(parseLocation)
+                        .filter(Boolean);
+                    const routePoints = [inLoc, ...tracePoints, ...(cycle.is_complete ? [outLoc] : [])]
+                        .filter(Boolean)
+                        .reduce((points, point) => {
+                            const previous = points[points.length - 1];
+                            if (!previous || previous.lat !== point.lat || previous.lng !== point.lng) {
+                                points.push(point);
+                            }
+                            return points;
+                        }, []);
+
+                    if (
+                        layerVisibility.trajectories
+                        && routePoints.length > 1
+                        && routePoints.some((point) => point.lat !== routePoints[0].lat || point.lng !== routePoints[0].lng)
+                    ) {
+                        const trajectoryLine = L.polyline(
+                            routePoints.map((point) => [point.lat, point.lng]),
+                            {
+                                color: '#06b6d4',
+                                weight: 3.5,
+                                opacity: 0.8,
+                                className: 'patrol-trajectory-path'
+                            }
+                        ).addTo(map);
+
+                        linesRef.current.push(trajectoryLine);
+                    }
 
                     if (inLoc && outLoc && cycle.is_complete) {
-                        // Complete cycle: Show Punch-In marker, Punch-Out marker, and Trajectory Line
+                        // Complete cycle: show punch-in and punch-out markers.
                         const adjIn = getAdjustedPosition(inLoc);
                         const adjOut = getAdjustedPosition(outLoc);
 
@@ -293,24 +323,9 @@ export const MapLivingMarkers = React.memo(({
                         outMarker.bindPopup(createPopupHtml(user, cycle, 'punchout'));
                         outMarker.on('click', () => onSelectOfficer && onSelectOfficer(user));
                         markersRef.current.push(outMarker);
-
-                        // 3. Patrol Trajectory Line
-                        if (layerVisibility.trajectories) {
-                            const trajectoryLine = L.polyline([
-                                [adjIn.lat, adjIn.lng],
-                                [adjOut.lat, adjOut.lng]
-                            ], {
-                                color: '#06b6d4',
-                                weight: 3.5,
-                                opacity: 0.8,
-                                className: 'patrol-trajectory-path'
-                            }).addTo(map);
-
-                            linesRef.current.push(trajectoryLine);
-                        }
                     } else {
                         // Incomplete / active cycle
-                        const activeLoc = inLoc || outLoc;
+                        const activeLoc = tracePoints[tracePoints.length - 1] || inLoc || outLoc;
                         if (activeLoc) {
                             const adjPos = getAdjustedPosition(activeLoc);
                             const marker = L.marker([adjPos.lat, adjPos.lng], {
@@ -341,12 +356,16 @@ export const MapLivingMarkers = React.memo(({
                     marker.on('click', () => onSelectOfficer && onSelectOfficer(user));
                     markersRef.current.push(marker);
 
-                    if (inLoc && outLoc && user.punchout_time && layerVisibility.trajectories) {
-                        const adjOut = getAdjustedPosition(outLoc);
-                        const line = L.polyline([
-                            [adjPos.lat, adjPos.lng],
-                            [adjOut.lat, adjOut.lng]
-                        ], {
+                    const tracePoints = (Array.isArray(user.location_trace) ? user.location_trace : [])
+                        .map(parseLocation)
+                        .filter(Boolean);
+                    const routePoints = [inLoc, ...tracePoints, ...(user.punchout_time ? [outLoc] : [])].filter(Boolean);
+                    if (
+                        layerVisibility.trajectories
+                        && routePoints.length > 1
+                        && routePoints.some((point) => point.lat !== routePoints[0].lat || point.lng !== routePoints[0].lng)
+                    ) {
+                        const line = L.polyline(routePoints.map((point) => [point.lat, point.lng]), {
                             color: '#06b6d4',
                             weight: 3.5,
                             opacity: 0.8,

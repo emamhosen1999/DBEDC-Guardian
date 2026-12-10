@@ -5,16 +5,18 @@ namespace App\Services\Attendance;
 use App\Models\HRM\Attendance;
 use App\Models\HRM\OvertimeRequest;
 use App\Services\Attendance\Contracts\ScheduleResolver;
+use App\Services\Attendance\DTO\ShiftSchedule;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
 /**
- * Decides whether a day can be claimed as overtime and for how much (owner policy, day-based):
- *  - only a day the employee WORKED (punch evidence) that is a holiday (pay only) or a rostered rest day (pay or replacement);
- *  - credit 1 day when at least half the (usual) shift was worked, 0.5 day from 2 h, nothing below;
- *  - a holiday or rest day with a punch-in and no punch-out can still be claimed (the employee declares the end time; the claim is
- *    flagged for the approver). Rest-day overtime PAY on a declared end time is a config switch (default allowed).
+ * Decides whether a day can be claimed as overtime, of which kind, and for how much (owner policy):
+ *  - HOURLY (working day, BLA s.108): the minutes worked beyond the rostered shift end (night shifts end the next day), rounded
+ *    down to the configured step, capped per day, and claimable from the minimum block;
+ *  - DAY (holiday: pay only; rostered rest day: pay or replacement, BLA s.103): credit 1 day when at least half the (usual)
+ *    shift was worked, 0.5 day from 2 h, nothing below;
+ *  - every claim requires a final recorded punch-out; a declared end time is not evidence of hours worked.
  */
 class OvertimeEligibilityService
 {
@@ -36,7 +38,7 @@ class OvertimeEligibilityService
      *   compensations: list<string>, first_in: ?string, last_out: ?string, claimed: bool
      * }
      */
-    public function evaluate(string $userId, CarbonInterface $date, ?CarbonInterface $declaredEnd = null): array
+    public function evaluate(string $userId, CarbonInterface $date): array
     {
         $date = $date->copy()->startOfDay();
         $schedule = $this->schedules->resolve($userId, $date);
@@ -51,31 +53,27 @@ class OvertimeEligibilityService
         $rows = Attendance::query()->where('user_id', $userId)->whereDate('date', $date->toDateString())->whereNotNull('punchin')->orderBy('punchin')->get();
         $punchedIn = $rows->isNotEmpty();
         $closed = $rows->filter(fn ($r) => $r->punchout !== null);
-        $punchOutMissing = $punchedIn && $closed->isEmpty();
+        $punchOutMissing = $punchedIn && $rows->last()?->punchout === null;
         $firstIn = $rows->first()?->punchin;
         $lastOut = $closed->sortByDesc('punchout')->first()?->punchout;
 
         // Verified minutes: closed punch pairs only.
         $worked = (int) $closed->sum(fn ($r) => max(0, $r->punchin->diffInMinutes($r->punchout)));
-        $declared = false;
-        if ($punchOutMissing && $declaredEnd !== null && $firstIn !== null && $declaredEnd->greaterThan($firstIn)) {
-            $worked = (int) $firstIn->diffInMinutes($declaredEnd);
-            $declared = true;
-        }
-
         $shift = $this->usualShiftMinutes($userId, $date, $schedule->isWorkingDay ? $schedule->fullDayMinutes : 0);
         $credit = $this->credit($worked, $shift);
 
         $base = [
             'date' => $date->toDateString(), 'day_type' => $dayType, 'holiday_on_rest_day' => $holidayOnRestDay, 'eligible' => false, 'code' => null, 'message' => null,
-            'punched_in' => $punchedIn, 'punch_out_missing' => $punchOutMissing, 'declared' => $declared,
+            'punched_in' => $punchedIn, 'punch_out_missing' => $punchOutMissing, 'declared' => false,
             'worked_minutes' => $worked, 'shift_minutes' => $shift, 'credit' => 0.0, 'compensations' => [],
             'first_in' => $firstIn?->toIso8601String(), 'last_out' => $lastOut?->toIso8601String(),
-            'claimed' => $this->existingClaim($userId, $date) !== null,
+            'claimed' => $this->existingClaim($userId, $date, $dayType === self::WORKING_DAY ? 'hourly' : 'day') !== null,
+            'claim_kind' => $dayType === self::WORKING_DAY ? 'hourly' : 'day',
+            'eligible_minutes' => 0,
         ];
 
         if ($dayType === self::WORKING_DAY) {
-            return ['code' => 'working_day', 'message' => __('overtime.refused.working_day')] + $base;
+            return $this->evaluateHourly($schedule, $rows, $base);
         }
         if (! $punchedIn) {
             return ['code' => 'no_punch', 'message' => __('overtime.refused.no_punch')] + $base;
@@ -83,24 +81,88 @@ class OvertimeEligibilityService
         if ($base['claimed']) {
             return ['code' => 'already_claimed', 'message' => __('overtime.refused.already_claimed')] + $base;
         }
+        if ($punchOutMissing) {
+            return ['code' => 'punch_out_missing', 'message' => __('overtime.refused.punch_out_required')] + $base;
+        }
 
         // Compensation choices for this kind of day.
         $compensations = $dayType === self::HOLIDAY ? ['payment'] : ['payment', 'replacement'];
-        if ($punchOutMissing && $dayType === self::REST_DAY && ! config('overtime_claims.allow_ot_pay_without_punch_out')) {
-            // Only when HR switches it off: rest-day pay needs verified hours, replacement can still ride on the declared end time.
-            $compensations = array_values(array_diff($compensations, ['payment']));
-        }
-
-        if ($punchOutMissing && ! $declared) {
-            // Eligible to claim, but the employee still has to declare the end time before a credit can be computed.
-            return ['eligible' => true, 'code' => 'declare_end', 'message' => __('overtime.refused.declare_end'), 'compensations' => $compensations] + $base;
-        }
 
         if ($credit <= 0) {
             return ['code' => 'under_minimum', 'message' => __('overtime.refused.under_minimum', ['hours' => round(config('overtime_claims.min_minutes') / 60, 1)])] + $base;
         }
 
         return ['eligible' => true, 'credit' => $credit, 'compensations' => $compensations] + $base;
+    }
+
+    /**
+     * A working day: the minutes worked beyond the rostered shift end are the claimable overtime (paid by the hour).
+     *
+     * @param  Collection<int, Attendance>  $rows  the day's punches, first punch-in first
+     */
+    private function evaluateHourly(ShiftSchedule $schedule, Collection $rows, array $base): array
+    {
+        $cfg = $this->hourlyRules();
+        $shiftEnd = $schedule->end->copy();
+        $closed = $rows->filter(fn ($r) => $r->punchout !== null);
+        $punchOutMissing = $rows->isNotEmpty() && $rows->last()?->punchout === null;
+
+        // Verified minutes beyond the shift end: the part of each closed punch pair that lies after it.
+        $beyond = (int) $closed->sum(fn ($r) => $this->minutesAfter($r->punchin, $r->punchout, $shiftEnd));
+        $worked = $base['worked_minutes'];
+        $eligible = $punchOutMissing ? 0 : $this->eligibleMinutes($beyond);
+
+        $base = [
+            'claim_kind' => 'hourly', 'declared' => false, 'compensations' => ['payment'], 'worked_minutes' => $worked,
+            'beyond_minutes' => $beyond, 'eligible_minutes' => $eligible, 'credit' => 0.0,
+            'shift_start' => $schedule->start->toIso8601String(), 'shift_end' => $shiftEnd->toIso8601String(),
+            'crosses_midnight' => (bool) $schedule->crossesMidnight,
+            'rules' => $cfg,
+        ] + $base;
+
+        if ($rows->isEmpty()) {
+            return ['code' => 'no_punch', 'message' => __('overtime.refused.no_punch')] + $base;
+        }
+        if ($base['claimed']) {
+            return ['code' => 'already_claimed', 'message' => __('overtime.refused.already_claimed')] + $base;
+        }
+        if ($punchOutMissing) {
+            return ['code' => 'punch_out_missing', 'message' => __('overtime.refused.punch_out_required'), 'eligible_minutes' => 0] + $base;
+        }
+        if ($eligible < $cfg['min_block_minutes']) {
+            return ['code' => 'under_minimum_hourly', 'message' => __('overtime.refused.under_minimum_hourly', ['minutes' => $cfg['min_block_minutes'], 'end' => $shiftEnd->format('H:i')])] + $base;
+        }
+
+        return ['eligible' => true] + $base;
+    }
+
+    /** The hourly rules in force (config), as the clients show them. */
+    public function hourlyRules(): array
+    {
+        return [
+            'min_block_minutes' => max(1, (int) config('overtime_claims.hourly.min_block_minutes', 30)),
+            'rounding_minutes' => max(1, (int) config('overtime_claims.hourly.rounding_minutes', 15)),
+            'daily_cap_minutes' => max(0, (int) config('overtime_claims.hourly.daily_cap_minutes', 120)),
+            'document_required' => (bool) config('overtime_claims.hourly.document_required', true),
+        ];
+    }
+
+    /** Raw minutes beyond the shift end -> claimable minutes: rounded down to the step, capped per day, 0 below the minimum block. */
+    public function eligibleMinutes(int $beyondMinutes): int
+    {
+        $cfg = $this->hourlyRules();
+        $rounded = intdiv(max(0, $beyondMinutes), $cfg['rounding_minutes']) * $cfg['rounding_minutes'];
+        $capped = $cfg['daily_cap_minutes'] > 0 ? min($rounded, $cfg['daily_cap_minutes']) : $rounded;
+
+        return $capped >= $cfg['min_block_minutes'] ? $capped : 0;
+    }
+
+    /** Minutes of [in, out] that lie after $after. */
+    private function minutesAfter(CarbonInterface $in, CarbonInterface $out, CarbonInterface $after): int
+    {
+        $from = $in->greaterThan($after) ? $in : $after;
+
+        return $out->greaterThan($from) ? (int) $from->diffInMinutes($out) : 0;
     }
 
     /** 1 day from half the shift, 0.5 day from the minimum (2 h), otherwise nothing. */
@@ -134,14 +196,20 @@ class OvertimeEligibilityService
         return 480;
     }
 
-    public function existingClaim(string $userId, CarbonInterface $date): ?OvertimeRequest
+    /**
+     * The live claim of that kind on that date. Hourly: a working-day claim or a legacy minute-based request (the same paid
+     * hours); day: a holiday or rest-day claim. Rejected and cancelled claims do not count.
+     */
+    public function existingClaim(string $userId, CarbonInterface $date, string $kind = 'day'): ?OvertimeRequest
     {
         return OvertimeRequest::query()->where('user_id', $userId)->whereDate('date', $date->toDateString())
-            ->whereNotIn('claim_type', [OvertimeRequest::LEGACY])->whereNotIn('status', ['rejected', 'cancelled'])->first();
+            ->whereIn('claim_type', $kind === 'hourly' ? OvertimeRequest::HOURLY_TYPES : OvertimeRequest::DAY_TYPES)
+            ->whereNotIn('status', ['rejected', 'cancelled'])->first();
     }
 
     /**
-     * Rest-day / holiday work in the claim window that has not been claimed (the "Overtime worked, not claimed" list).
+     * Overtime in the claim window that has not been claimed (the "Overtime worked, not claimed" list): rest-day and holiday work
+     * (day claims) and working days with time beyond the shift end (hourly claims).
      *
      * @return Collection<int, array<string, mixed>>
      */

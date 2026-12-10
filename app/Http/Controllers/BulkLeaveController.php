@@ -8,13 +8,18 @@ use App\Models\HRM\Department;
 use App\Models\HRM\Holiday;
 use App\Models\HRM\Leave;
 use App\Models\HRM\LeaveSetting;
+use App\Models\User;
 use App\Services\Access\DepartmentScope;
 use App\Services\Leave\BulkLeaveService;
+use App\Services\Leave\LeaveBalanceSummaryService;
+use App\Services\Leave\LeaveCrudService;
 use App\Services\Leave\LeaveQueryService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class BulkLeaveController extends Controller
@@ -74,21 +79,7 @@ class BulkLeaveController extends Controller
 
                 // Get updated leave types and counts
                 $leaveTypes = LeaveSetting::all();
-                $leaveCounts = Leave::where('user_id', $userId)
-                    ->whereYear('from_date', $year)
-                    ->whereRaw('LOWER(status) IN (?, ?)', ['approved', 'pending'])
-                    ->selectRaw('leave_type, SUM(no_of_days) as days_used')
-                    ->groupBy('leave_type')
-                    ->get()
-                    ->map(function ($leave) use ($leaveTypes) {
-                        $leaveType = $leaveTypes->find($leave->leave_type);
-
-                        return [
-                            'leave_type' => $leaveType ? $leaveType->type : 'Unknown',
-                            'days_used' => $leave->days_used,
-                            'remaining_days' => $leaveType ? max(0, $leaveType->days - $leave->days_used) : 0,
-                        ];
-                    });
+                $leaveCounts = $this->leaveCountsForUser((string) $userId, (int) $year, $leaveTypes);
 
                 $response = [
                     'success' => true,
@@ -172,24 +163,24 @@ class BulkLeaveController extends Controller
             $leaveTypes = LeaveSetting::all();
 
             // Calculate remaining balances for the specific user
-            $usedLeaves = Leave::where('user_id', $userId)
-                ->whereYear('from_date', $year)
-                ->whereRaw('LOWER(status) IN (?, ?)', ['approved', 'pending'])
-                ->selectRaw('leave_type, SUM(no_of_days) as total_used')
-                ->groupBy('leave_type')
-                ->pluck('total_used', 'leave_type');
+            $leaveTypes = LeaveSetting::all();
+            $leaveCounts = $this->leaveCountsForUser(
+                (string) $userId,
+                (int) $year,
+                $leaveTypes
+            )->keyBy('id');
 
             // Add remaining balance information to leave types
-            $leaveTypesWithBalance = $leaveTypes->map(function ($type) use ($usedLeaves) {
-                $used = $usedLeaves->get($type->id, 0);
-                $remaining = max(0, $type->days - $used);
+            $leaveTypesWithBalance = $leaveTypes->map(function ($type) use ($leaveCounts) {
+                $balance = $leaveCounts->get($type->id);
 
                 return [
                     'id' => $type->id,
                     'type' => $type->type,
                     'days' => $type->days,
-                    'used' => $used,
-                    'remaining' => $remaining,
+                    'used' => $balance['days_used'] ?? 0,
+                    'pending' => $balance['pending_days'] ?? 0,
+                    'remaining' => $balance['remaining_days'] ?? (float) $type->days,
                 ];
             });
 
@@ -330,8 +321,25 @@ class BulkLeaveController extends Controller
                 ], 422);
             }
 
-            // Perform bulk deletion
-            $deletedCount = Leave::whereIn('id', $leaveIds)->delete();
+            try {
+                $deletedCount = DB::transaction(function () use ($leavesToDelete): int {
+                    foreach ($leavesToDelete as $leave) {
+                        app(LeaveCrudService::class)->deleteLeave((int) $leave->id);
+                    }
+
+                    return $leavesToDelete->count();
+                });
+            } catch (\RuntimeException $exception) {
+                if ($exception->getCode() !== 422) {
+                    throw $exception;
+                }
+
+                return response()->json([
+                    'success' => false,
+                    'error' => $exception->getMessage(),
+                    'message' => 'Cannot delete leave requests',
+                ], 422);
+            }
 
             // Get updated leave statistics for affected users
             $affectedUserIds = $leavesToDelete->pluck('user_id')->unique();
@@ -342,21 +350,7 @@ class BulkLeaveController extends Controller
 
                 // Get updated leave types and counts for this user
                 $leaveTypes = LeaveSetting::all();
-                $leaveCounts = Leave::where('user_id', $userId)
-                    ->whereYear('from_date', $year)
-                    ->whereRaw('LOWER(status) IN (?, ?)', ['approved', 'pending'])
-                    ->selectRaw('leave_type, SUM(no_of_days) as days_used')
-                    ->groupBy('leave_type')
-                    ->get()
-                    ->map(function ($leave) use ($leaveTypes) {
-                        $leaveType = $leaveTypes->find($leave->leave_type);
-
-                        return [
-                            'leave_type' => $leaveType ? $leaveType->type : 'Unknown',
-                            'days_used' => $leave->days_used,
-                            'remaining_days' => $leaveType ? max(0, $leaveType->days - $leave->days_used) : 0,
-                        ];
-                    });
+                $leaveCounts = $this->leaveCountsForUser((string) $userId, (int) $year, $leaveTypes);
 
                 $updatedLeavesData[$userId] = $leaveCounts;
             }
@@ -424,5 +418,35 @@ class BulkLeaveController extends Controller
                 'details' => config('app.debug') ? $e->getMessage() : 'Internal server error',
             ], 500);
         }
+    }
+
+    /**
+     * @param  Collection<int, LeaveSetting>  $leaveTypes
+     * @return Collection<int, array{id: int, leave_type: string, days_used: int|float, pending_days: int|float, remaining_days: int|float}>
+     */
+    private function leaveCountsForUser(string $userId, int $year, Collection $leaveTypes): Collection
+    {
+        $user = User::query()->find($userId);
+        $summary = $user
+            ? app(LeaveBalanceSummaryService::class)
+                ->summarize(collect([$user]), $leaveTypes, $year)[(string) $user->getKey()] ?? null
+            : null;
+
+        return $leaveTypes->map(function (LeaveSetting $leaveType) use ($summary): array {
+            $balance = $summary['by_type'][$leaveType->id] ?? [
+                'allocated' => $leaveType->days,
+                'used' => 0,
+                'pending' => 0,
+                'balance' => $leaveType->days,
+            ];
+
+            return [
+                'id' => (int) $leaveType->id,
+                'leave_type' => (string) $leaveType->type,
+                'days_used' => $balance['used'],
+                'pending_days' => $balance['pending'],
+                'remaining_days' => $balance['balance'],
+            ];
+        })->values();
     }
 }

@@ -2,16 +2,22 @@
 
 namespace Tests\Feature\Api;
 
-use App\Models\HRM\CompOffLedger;
+use App\Models\HRM\Attendance;
+use App\Models\HRM\Department;
+use App\Models\HRM\OvertimeRequest;
 use App\Models\HRM\RosterDay;
 use App\Models\HRM\Shift;
+use App\Models\HRM\ShiftAssignment;
 use App\Models\User;
-use App\Models\HRM\Department;
 use App\Services\Attendance\CompOffService;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
+use Tests\Support\Attachments\SyntheticDocuments;
 use Tests\TestCase;
 
 class MobileAttendanceRequestApiTest extends TestCase
@@ -70,8 +76,8 @@ class MobileAttendanceRequestApiTest extends TestCase
         Sanctum::actingAs($employee);
 
         $response = $this->postJson('/api/v1/attendance/regularizations', [
-            'date'   => '2026-06-10',
-            'type'   => 'missed_day',
+            'date' => '2026-06-10',
+            'type' => 'missed_day',
             'reason' => 'I was sick but forgot to apply leave',
         ]);
 
@@ -80,8 +86,8 @@ class MobileAttendanceRequestApiTest extends TestCase
 
         $this->assertDatabaseHas('attendance_regularizations', [
             'user_id' => $employee->id,
-            'date'    => '2026-06-10',
-            'status'  => 'pending',
+            'date' => '2026-06-10',
+            'status' => 'pending',
         ]);
     }
 
@@ -99,8 +105,8 @@ class MobileAttendanceRequestApiTest extends TestCase
         Sanctum::actingAs(User::factory()->create());
 
         $this->postJson('/api/v1/attendance/regularizations', [
-            'date'   => '2026-06-10',
-            'type'   => 'invalid_type',
+            'date' => '2026-06-10',
+            'type' => 'invalid_type',
             'reason' => 'reason',
         ])
             ->assertStatus(422)
@@ -111,22 +117,22 @@ class MobileAttendanceRequestApiTest extends TestCase
     {
         $manager = User::factory()->create();
         $employee = User::factory()->create(['report_to' => $manager->id]);
-        $other    = User::factory()->create();
+        $other = User::factory()->create();
 
         Sanctum::actingAs($employee);
 
         // Submit one regularization for this employee
         $this->postJson('/api/v1/attendance/regularizations', [
-            'date'   => '2026-06-10',
-            'type'   => 'missed_day',
+            'date' => '2026-06-10',
+            'type' => 'missed_day',
             'reason' => 'Forgot to apply leave',
         ])->assertCreated();
 
         // Submit another for a different user (should not appear in the response)
         Sanctum::actingAs($other);
         $this->postJson('/api/v1/attendance/regularizations', [
-            'date'   => '2026-06-11',
-            'type'   => 'missing_punchin',
+            'date' => '2026-06-11',
+            'type' => 'missing_punchin',
             'reason' => 'Forgot to punch in',
         ])->assertCreated();
 
@@ -147,19 +153,19 @@ class MobileAttendanceRequestApiTest extends TestCase
     private function workedRestDay(User $employee, string $date = '2026-06-10'): void
     {
         $shift = Shift::factory()->create();
-        \App\Models\HRM\ShiftAssignment::factory()->create(['scope_type' => 'user', 'scope_id' => $employee->id, 'shift_id' => $shift->id, 'effective_from' => '2026-01-01', 'anchor_date' => '2026-01-01']);
+        ShiftAssignment::factory()->create(['scope_type' => 'user', 'scope_id' => $employee->id, 'shift_id' => $shift->id, 'effective_from' => '2026-01-01', 'anchor_date' => '2026-01-01']);
         RosterDay::create(['user_id' => $employee->id, 'date' => $date, 'shift_id' => null, 'source' => 'manual', 'locked' => true]);
-        \App\Models\HRM\Attendance::create(['user_id' => $employee->id, 'date' => $date, 'punchin' => "$date 09:00:00", 'punchout' => "$date 17:00:00"]);
+        Attendance::create(['user_id' => $employee->id, 'date' => $date, 'punchin' => "$date 09:00:00", 'punchout' => "$date 17:00:00"]);
     }
 
     public function test_authenticated_employee_can_submit_an_overtime_claim_for_a_worked_rest_day(): void
     {
-        \Illuminate\Support\Facades\Storage::fake('attachments');
+        Storage::fake('attachments');
         $employee = User::factory()->create();
         $this->workedRestDay($employee);
         Sanctum::actingAs($employee);
 
-        $token = $this->postJson('/api/v1/attachments/stage', ['file' => \Illuminate\Http\UploadedFile::fake()->createWithContent('claim.jpg', \Tests\Support\Attachments\SyntheticDocuments::jpeg(\Tests\Support\Attachments\SyntheticDocuments::page(), 88))])
+        $token = $this->postJson('/api/v1/attachments/stage', ['file' => UploadedFile::fake()->createWithContent('claim.jpg', SyntheticDocuments::jpeg(SyntheticDocuments::page(), 88))])
             ->assertCreated()->json('data.token');
 
         $this->postJson('/api/v1/attendance/overtime', ['date' => '2026-06-10', 'compensation' => 'replacement', 'attachment_tokens' => [$token]])
@@ -168,17 +174,20 @@ class MobileAttendanceRequestApiTest extends TestCase
         $this->assertDatabaseHas('overtime_requests', ['user_id' => $employee->id, 'date' => '2026-06-10', 'claim_type' => 'rest_day', 'compensation' => 'replacement']);
     }
 
-    public function test_overtime_for_a_working_day_is_refused(): void
+    public function test_overtime_for_a_working_day_is_an_hourly_claim(): void
     {
-        \Illuminate\Support\Facades\Storage::fake('attachments');
+        Storage::fake('attachments');
         $employee = User::factory()->create();
         $this->workedRestDay($employee, '2026-06-10');
-        \App\Models\HRM\Attendance::create(['user_id' => $employee->id, 'date' => '2026-06-11', 'punchin' => '2026-06-11 09:00:00', 'punchout' => '2026-06-11 21:00:00']);
+        Attendance::create(['user_id' => $employee->id, 'date' => '2026-06-11', 'punchin' => '2026-06-11 09:00:00', 'punchout' => '2026-06-11 21:00:00']);
         Sanctum::actingAs($employee);
-        $token = $this->postJson('/api/v1/attachments/stage', ['file' => \Illuminate\Http\UploadedFile::fake()->createWithContent('claim.jpg', \Tests\Support\Attachments\SyntheticDocuments::jpeg(\Tests\Support\Attachments\SyntheticDocuments::page(), 88))])->json('data.token');
+        $token = $this->postJson('/api/v1/attachments/stage', ['file' => UploadedFile::fake()->createWithContent('claim.jpg', SyntheticDocuments::jpeg(SyntheticDocuments::page(), 88))])->json('data.token');
 
+        // Working-day overtime is claimed by the hour: a day credit is refused, minutes up to the eligible (capped) amount are accepted.
         $this->postJson('/api/v1/attendance/overtime', ['date' => '2026-06-11', 'compensation' => 'payment', 'attachment_tokens' => [$token]])
-            ->assertStatus(422)->assertJsonValidationErrors(['date']);
+            ->assertStatus(422)->assertJsonValidationErrors(['minutes']);
+        $this->postJson('/api/v1/attendance/overtime', ['date' => '2026-06-11', 'minutes' => 120, 'attachment_tokens' => [$token]])
+            ->assertCreated()->assertJsonPath('data.claim_kind', 'hourly')->assertJsonPath('data.claimed_minutes', 120);
     }
 
     public function test_overtime_submission_validates_required_fields(): void
@@ -203,10 +212,10 @@ class MobileAttendanceRequestApiTest extends TestCase
     public function test_authenticated_employee_can_list_own_overtime_requests(): void
     {
         $employee = User::factory()->create();
-        $other    = User::factory()->create();
+        $other = User::factory()->create();
         // Minute-based requests are read-only history; they are still listed (flagged legacy).
-        \App\Models\HRM\OvertimeRequest::factory()->create(['user_id' => $employee->id, 'date' => '2026-06-10', 'requested_minutes' => 90]);
-        \App\Models\HRM\OvertimeRequest::factory()->create(['user_id' => $other->id, 'date' => '2026-06-11', 'requested_minutes' => 60]);
+        OvertimeRequest::factory()->create(['user_id' => $employee->id, 'date' => '2026-06-10', 'requested_minutes' => 90]);
+        OvertimeRequest::factory()->create(['user_id' => $other->id, 'date' => '2026-06-11', 'requested_minutes' => 60]);
 
         Sanctum::actingAs($employee);
         $response = $this->getJson('/api/v1/attendance/overtime/mine');
@@ -227,7 +236,7 @@ class MobileAttendanceRequestApiTest extends TestCase
 
         /** @var CompOffService $svc */
         $svc = app(CompOffService::class);
-        $svc->credit($employee->id, 1.0, 'overtime', null, 'Test credit', \Carbon\Carbon::today());
+        $svc->credit($employee->id, 1.0, 'overtime', null, 'Test credit', Carbon::today());
 
         Sanctum::actingAs($employee);
 
@@ -293,18 +302,18 @@ class MobileAttendanceRequestApiTest extends TestCase
         $employee = User::factory()->create();
 
         $shift = Shift::create([
-            'name'  => 'Morning',
-            'code'  => 'MOR',
+            'name' => 'Morning',
+            'code' => 'MOR',
             'color' => '#ff0000',
             'start_time' => '09:00',
-            'end_time'   => '17:00',
+            'end_time' => '17:00',
         ]);
 
         RosterDay::create([
-            'user_id'  => $employee->id,
-            'date'     => '2026-06-10',
+            'user_id' => $employee->id,
+            'date' => '2026-06-10',
             'shift_id' => $shift->id,
-            'source'   => 'manual',
+            'source' => 'manual',
         ]);
 
         Sanctum::actingAs($employee);
@@ -332,21 +341,21 @@ class MobileAttendanceRequestApiTest extends TestCase
     public function test_my_roster_only_returns_the_authenticated_users_days(): void
     {
         $employee = User::factory()->create();
-        $other    = User::factory()->create();
+        $other = User::factory()->create();
 
         $shift = Shift::create([
-            'name'  => 'Evening',
-            'code'  => 'EVE',
+            'name' => 'Evening',
+            'code' => 'EVE',
             'color' => '#0000ff',
             'start_time' => '14:00',
-            'end_time'   => '22:00',
+            'end_time' => '22:00',
         ]);
 
         RosterDay::create([
-            'user_id'  => $other->id,
-            'date'     => '2026-06-15',
+            'user_id' => $other->id,
+            'date' => '2026-06-15',
             'shift_id' => $shift->id,
-            'source'   => 'manual',
+            'source' => 'manual',
         ]);
 
         Sanctum::actingAs($employee);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PEOPLE_LAYER, buildGeofences, buildLayers, buildPeople, buildTrajectories, buildWaypoints, filterRows, placeOf } from '../timesheetMap';
+import { PEOPLE_LAYER, TRAJECTORY_LAYER, buildGeofences, buildLayers, buildPeople, buildTrajectories, buildWaypoints, filterRows, placeOf } from '../timesheetMap';
 
 const row = (over = {}) => ({
     user_id: '1', employee_id: 'E1', name: 'Rahim', designation: 'Patrol Officer', department: 'O&M', profile_image_url: '/p.jpg',
@@ -66,6 +66,45 @@ describe('overlays from the attendance types', () => {
         const moved = row({ punchout_location: { lat: 24, lng: 90.5 }, punchout_time: '17:00:00' });
         const same = row({ employee_id: 'E3', punchout_location: { lat: 23.9, lng: 90.4 }, punchout_time: '17:00:00' });
         expect(buildTrajectories([moved, same, row({ employee_id: 'E4' })])).toHaveLength(1);
+    });
+
+    it('draws each attendance route through samples and ends open periods at the latest sample', () => {
+        const complete = row({
+            status: 'completed',
+            cycles: [{
+                attendance_id: 21,
+                is_complete: true,
+                punchin_location: { lat: 23.9, lng: 90.4 },
+                punchout_location: { lat: 24.1, lng: 90.6 },
+                punchin_time: '08:00:00',
+                punchout_time: '16:00:00',
+                location_trace: [{ lat: 24, lng: 90.5, captured_at: '2026-10-10T12:00:00+06:00' }],
+            }],
+        });
+        const active = row({
+            employee_id: 'E2',
+            cycles: [{
+                attendance_id: 22,
+                is_complete: false,
+                punchin_location: { lat: 23.9, lng: 90.4 },
+                punchout_location: null,
+                punchin_time: '08:00:00',
+                location_trace: [{ lat: 24, lng: 90.5 }],
+            }],
+        });
+
+        const routes = buildTrajectories([complete, active]);
+
+        expect(routes).toHaveLength(2);
+        expect(routes[0]).toMatchObject({
+            id: `${TRAJECTORY_LAYER}:E1:21`,
+            path: [[23.9, 90.4], [24, 90.5], [24.1, 90.6]],
+        });
+        expect(routes[1]).toMatchObject({
+            id: `${TRAJECTORY_LAYER}:E2:22`,
+            path: [[23.9, 90.4], [24, 90.5]],
+        });
+        expect(buildPeople([active], 'd', null).features[0]).toMatchObject({ lat: 24, lng: 90.5 });
     });
 });
 
