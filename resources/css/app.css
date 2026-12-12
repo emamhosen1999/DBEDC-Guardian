@@ -54,6 +54,92 @@ html, body, #app {
   padding: 0;
 }
 
+/* Shared Inertia navigation feedback, themed by the active Radix appearance. */
+.navigation-progress {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 99999;
+  pointer-events: none;
+}
+/* Keep the viewport-level indicator above the app canvas stacking layer. */
+.app-bg-grid > .navigation-progress {
+  position: fixed;
+  z-index: 99999;
+}
+.navigation-progress__track {
+  position: relative;
+  height: 3px;
+  overflow: hidden;
+  background: var(--accent-a4);
+  box-shadow: 0 1px 8px var(--accent-a5);
+}
+.navigation-progress__bar {
+  width: 100%;
+  height: 100%;
+  background: var(--accent-9);
+  box-shadow: 0 0 10px var(--accent-a9);
+  transform-origin: left center;
+  transition: width 180ms ease-out;
+}
+.navigation-progress[data-indeterminate] .navigation-progress__bar {
+  width: 34%;
+  animation: navigation-progress-crawl 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.navigation-progress__status {
+  position: absolute;
+  top: 0.875rem;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 2.25rem;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--accent-a5);
+  border-radius: 999px;
+  background: var(--color-panel-solid, var(--color-background));
+  box-shadow: var(--shadow-4);
+  color: var(--gray-12);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  transform: translateX(-50%);
+  animation: navigation-progress-enter 150ms ease-out both;
+}
+.navigation-progress__spinner {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  border: 2px solid var(--accent-a5);
+  border-top-color: var(--accent-9);
+  border-radius: 50%;
+  animation: navigation-progress-spin 700ms linear infinite;
+}
+@keyframes navigation-progress-crawl {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(330%); }
+}
+@keyframes navigation-progress-enter {
+  from { opacity: 0; transform: translate(-50%, -0.25rem); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@keyframes navigation-progress-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .navigation-progress__spinner {
+    animation: none;
+  }
+  .navigation-progress[data-indeterminate] .navigation-progress__bar {
+    width: 72%;
+    animation: none;
+    transition: none;
+  }
+  .navigation-progress__status {
+    animation: none;
+  }
+}
+
 /* Hide scrollbar but allow scrolling */
 .scrollbar-hide {
   -ms-overflow-style: none;
@@ -300,4 +386,3 @@ font[style] {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--gray-a6);
 }
-

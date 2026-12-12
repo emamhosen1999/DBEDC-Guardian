@@ -18,6 +18,7 @@ import queryClient from './api/reactQueryClient';
 import { showToast, showForbiddenToastUnlessHandled } from './utils/toastUtils';
 import { initInstantNavigation } from './utils/instant-navigation';
 import { subscribeDesktopNavigation } from './utils/desktop-bridge';
+import NavigationProgress from './Components/NavigationProgress';
 
 // Initialize secure device authentication
 initializeDeviceAuth();
@@ -147,6 +148,7 @@ createInertiaApp({
                 <QueryClientProvider client={queryClient}>
                     <RadixThemeProvider>
                         <RadixThemeShell>
+                            <NavigationProgress />
                             <App {...props} />
                         </RadixThemeShell>
                     </RadixThemeProvider>

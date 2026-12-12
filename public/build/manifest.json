@@ -1246,7 +1246,7 @@
     "src": "public/assets/images/logo.png"
   },
   "resources/css/app.css": {
-    "file": "assets/css/app-DfYHl5OS.css",
+    "file": "assets/css/app-BTUKMRAM.css",
     "src": "resources/css/app.css",
     "isEntry": true
   },
@@ -5727,7 +5727,7 @@
     ]
   },
   "resources/js/app.jsx": {
-    "file": "assets/js/app-CAJkHwd3.js",
+    "file": "assets/js/app-D-l-Dwod.js",
     "name": "app",
     "src": "resources/js/app.jsx",
     "isEntry": true,
@@ -5891,7 +5891,7 @@
       "resources/js/Pages/UserDevices.jsx"
     ],
     "css": [
-      "assets/css/app-DfYHl5OS.css"
+      "assets/css/app-BTUKMRAM.css"
     ],
     "assets": [
       "assets/woff2/roboto-cyrillic-ext-300-normal-DIxttMbC.woff2",
